@@ -8,10 +8,10 @@
     "typecheck": "next typegen && tsc --noEmit"
   },
   "dependencies": {
-    "next": "^16.5.0",
+    "next": "^16.5.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "better-auth": "1.7.29",
+    "better-auth": "1.7.30",
     "@valostudy/config": "workspace:*",
     "@valostudy/db": "workspace:*",
     "@valostudy/prompts": "workspace:*",
@@ -21,8 +21,8 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "tailwind-merge": "^3.7.3",
-    "@radix-ui/react-slot": "^1.5.0",
-    "@better-auth/passkey": "1.7.29",
+    "@radix-ui/react-slot": "^1.5.3",
+    "@better-auth/passkey": "1.7.30",
     "sharp": "0.35.6"
   },
   "devDependencies": {
