@@ -8,7 +8,7 @@
     "start": "tsx src/index.ts"
   },
   "dependencies": {
-    "bullmq": "^6.7.12",
+    "bullmq": "^6.7.15",
     "ioredis": "^5.11.1",
     "@valostudy/config": "workspace:*",
     "@valostudy/db": "workspace:*",
@@ -17,7 +17,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "tsx": "^4.21.0",
+    "tsx": "^4.23.16",
     "esbuild": "^0.28.2"
   }
 }
