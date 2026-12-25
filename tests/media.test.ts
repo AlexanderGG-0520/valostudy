@@ -88,3 +88,39 @@ it("captures process errors, timeouts and missing executables", async () => {
   await expect(runProcess(process.execPath, ["-e", "setInterval(()=>{},1000)"], 50)).rejects.toThrow("timeout=true");
   await expect(runProcess("valostudy-missing-binary", [], 1000)).rejects.toThrow();
 });
+
+it("preserves individual source frame timestamps, including variable-rate gaps", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "valostudy-native-"));
+  try {
+    const source = join(dir, "variable.mp4");
+    const output = join(dir, "frames");
+    const fixed = join(dir, "fixed");
+    await mkdir(output);
+    await mkdir(fixed);
+    await runProcess("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=60",
+      "-t", "1", "-vf", "select=not(mod(n\\,3))+not(mod(n\\,7))",
+      "-fps_mode", "vfr", "-c:v", "mpeg4", source,
+    ], 10000);
+    const reference = JSON.parse(await runProcess("ffprobe", [
+      "-v", "error", "-select_streams", "v:0", "-show_frames",
+      "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", source,
+    ], 10000)).frames.map((row: { best_effort_timestamp_time: string }) => Number(row.best_effort_timestamp_time));
+    await expect(extract(source, output, { fps: 60, native: true }, { maxFrames: 2, maxVideoSeconds: 2 })).rejects.toThrow("exceeds plan limit");
+    const result = await extract(source, output, { fps: 60, native: true });
+    expect(result.schemaVersion).toBe("1.2.0");
+    expect(result.media.sampling.strategy).toBe("native");
+    expect(result.frames.map((frame) => frame.timestampMs)).toEqual(reference.map((time: number) => Math.round((time - reference[0]) * 1000)));
+    expect(result.frames.every((frame) => frame.source.kind === "source_frame" && !frame.source.approximateTimestamp)).toBe(true);
+    expect(result.timeline.coverage.complete).toBe(true);
+    expect(new Set(result.frames.slice(1).map((frame, i) => frame.timestampMs - result.frames[i].timestampMs)).size).toBeGreaterThan(1);
+    const sampled = await extract(source, fixed, { fps: 60 });
+    expect(sampled.schemaVersion).toBe("1.1.0");
+    expect(sampled.media.sampling.fps).toBe(60);
+    expect(sampled.frames[1].timestampMs).toBe(17);
+    expect(sampled.frames[2].timestampMs).toBe(33);
+    expect(sampled.frames.length).toBeGreaterThan(result.frames.length);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

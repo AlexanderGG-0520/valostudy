@@ -40,6 +40,9 @@ describe("shared validation", () => {
     expect(studyCreationSchema.safeParse({ ...input, video: { size: MAX_UPLOAD_BYTES + 1, mimeType: "video/mp4" } }).success).toBe(false);
     expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 5 } }).success).toBe(true);
     expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 3 } }).success).toBe(false);
+    expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 60 } }).success).toBe(true);
+    expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 61 } }).success).toBe(false);
+    expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 60, native: true } }).success).toBe(true);
     expect(PLAN_LIMITS.free.cooldownHours).toBe(6);
     expect(PLAN_LIMITS.plus.rollingStudyLimit).toBe(15);
     expect(PLAN_LIMITS.pro.rollingStudyLimit).toBe(60);

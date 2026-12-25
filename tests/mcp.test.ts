@@ -153,7 +153,7 @@ describe("ValoStudy MCP", () => {
     expect(body.result.resultType).toBe("complete");
     expect(body.result._meta["io.modelcontextprotocol/serverInfo"]).toEqual({
       name: "valostudy",
-      version: "1.3.1",
+      version: "1.4.0",
     });
   });
 
@@ -490,7 +490,7 @@ describe("ValoStudy MCP", () => {
     const response = await handleMcpRequest(request);
     const body = await response.json();
     expect(body.result.protocolVersion).toBe("2025-11-25");
-    expect(body.result.serverInfo).toEqual({ name: "valostudy", version: "1.3.1" });
+    expect(body.result.serverInfo).toEqual({ name: "valostudy", version: "1.4.0" });
     expect(body.result.capabilities).toEqual({ tools: { listChanged: false } });
   });
 

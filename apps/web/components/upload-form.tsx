@@ -174,14 +174,16 @@ export function UploadForm() {
       if (file.size > limits.maxUploadBytes)
         throw new Error(`このプランでは動画は最大 ${limits.maxUploadBytes / 1024 ** 3} GiB です`);
 
-      const fps = Number(data.get("fps"));
+      const native = data.get("fps") === "native";
+      const fps = native ? 60 : Number(data.get("fps"));
+      if (native && !limits.nativeFrames) throw new Error("元フレーム抽出はCoach限定です");
       if (fps > limits.maxFps)
         throw new Error(`このプランでは最大 ${limits.maxFps} FPS です`);
       const duration = await browserVideoDuration(file);
       if (duration !== null) {
         if (duration > limits.maxVideoSeconds)
           throw new Error(`このプランでは録画は最大 ${limits.maxVideoSeconds / 3600} 時間です`);
-        if (Math.ceil(duration * fps) > limits.maxFrames)
+        if (!native && Math.ceil(duration * fps) > limits.maxFrames)
           throw new Error("この録画ではフレーム数が多すぎます。抽出間隔を長くしてください");
       }
 
@@ -203,7 +205,7 @@ export function UploadForm() {
         },
         visibility: data.get("visibility"),
         video: { size: file.size, mimeType: mimeTypeFor(file) },
-        processing: { fps },
+        processing: { fps, ...(native ? { native: true as const } : {}) },
       });
 
       const created = await jsonRequest("/api/studies", input) as {
@@ -484,10 +486,15 @@ export function UploadForm() {
               <option value="0.25">4秒ごと · 軽量</option>
               <option value="0.5">2秒ごと · 推奨</option>
               <option value="1">1秒ごと · 高密度</option>
-              {limits.maxFps >= 2 && <option value="2">0.5秒ごと · Plus high density</option>}
-              {limits.maxFps >= 5 && <option value="5">0.2秒ごと · Pro / Coach maximum</option>}
+              <option value="2">2 FPS · 0.5秒ごと</option>
+              <option value="5">5 FPS · 0.2秒ごと</option>
+              <option value="10">10 FPS · 100msごと</option>
+              <option value="15">15 FPS · 約67msごと</option>
+              <option value="30">30 FPS · 約33msごと</option>
+              <option value="60">60 FPS · 約17msごと</option>
+              {limits.nativeFrames && <option value="native">元動画の全フレーム · Coach</option>}
             </select>
-            <span className="field-hint">このプランは最大 {limits.maxFps} FPS / {limits.maxFrames.toLocaleString()} フレーム。</span>
+            <span className="field-hint">このプランは最大 {limits.maxFps} FPS / {limits.maxFrames.toLocaleString()} フレーム。60 FPSでは最大 {Math.floor(limits.maxFrames / 60 / 60)} 分。固定FPSが元動画より高い場合は画像が重複します。{limits.nativeFrames && " 元フレーム抽出は実際の枚数で判定します。"}</span>
           </label>
           <label>
             <span className="field-label">公開範囲</span>

@@ -23,12 +23,12 @@ vi.mock("@valostudy/storage", async (original) => ({
   },
 }));
 vi.mock("../apps/web/lib/auth", () => ({ auth: () => ({ api: { getSession: state.getSession } }) }));
-import { createStudy, readableStudy, buildManifest, enqueueCompletedUpload, ownedUpload } from "../apps/web/lib/studies";
+import { createStudy, readableStudy, buildCanonicalMatch, buildPublicAiStudyIndex, buildManifest, enqueueCompletedUpload, ownedUpload } from "../apps/web/lib/studies";
 import { buildComparisonManifest, createComparison } from "../apps/web/lib/comparisons";
 import { apiOwner, createApiKey, revokeApiKey } from "../apps/web/lib/api-auth";
 import { assignStudy, buildClientManifest, createClient, deleteClient, listClients } from "../apps/web/lib/workspace";
 import { processVideo } from "../apps/worker/src/process";
-import { billingStatus, currentPlan } from "../apps/web/lib/billing";
+import { assertPlanInput, billingStatus, currentPlan } from "../apps/web/lib/billing";
 import { createPaymentLinkCheckout, processStripeEvent } from "../apps/web/lib/stripe";
 import { runProcess } from "../apps/worker/src/media";
 import { GET as frameGET } from "../apps/web/app/[id]/frames/[name]/route";
@@ -212,7 +212,12 @@ it("does not grant Pro when a Pro checkout intent is paid through the Plus Payme
 });
 
 it("enforces Free media limits and snapshots an active Plus entitlement", async () => {
-  await expect(createStudy("owner", { ...input, processing: { fps: 2 as const } }))
+  for (const plan of ["free", "plus", "pro", "coach"] as const) {
+    expect(() => assertPlanInput(plan, { ...input, processing: { fps: 60 } })).not.toThrow();
+    if (plan !== "coach") expect(() => assertPlanInput(plan, { ...input, processing: { fps: 60, native: true } })).toThrow("requires Coach");
+  }
+  expect(() => assertPlanInput("coach", { ...input, processing: { fps: 60, native: true } })).not.toThrow();
+  await expect(createStudy("owner", { ...input, processing: { fps: 60 as const, native: true as const } }))
     .rejects.toMatchObject({ status: 403 });
 
   await database.insert(schema.billingSubscriptions).values({
@@ -221,7 +226,7 @@ it("enforces Free media limits and snapshots an active Plus entitlement", async 
     status: "active",
     currentPeriodEnd: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000),
   });
-  const study = await createStudy("owner", { ...input, processing: { fps: 2 as const } });
+  const study = await createStudy("owner", { ...input, processing: { fps: 60 as const } });
   expect(study.plan).toBe("plus");
 });
 it("gates longitudinal comparisons to paid plans and emits a usable comparison manifest", async () => {
@@ -493,21 +498,23 @@ it("rejects an oversized remote object before downloading", async () => {
     id: study.id, attemptsMade: 0, opts: { attempts: 1 } })).rejects.toThrow("Source size mismatch");
   expect((await readableStudy(study.id))?.status).toBe("failed");
 });
-it("runs the worker on real video and commits frames, metadata and terminal state once", async () => {
+it.each([false, true])("runs the worker on real video and commits frames, metadata and terminal state once (native=%s)", async (native) => {
   const directory = await mkdtemp(join(tmpdir(), "valostudy-pipeline-"));
   try {
     const path = join(directory, "source.mp4");
     await runProcess("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
       "-t", "3", "-c:v", "mpeg4", path], 10000);
     const bytes = await readFile(path);
-    const study = await createStudy("owner", { ...input, video: { ...input.video, size: bytes.length } });
+    if (native) await database.update(schema.user).set({ email: "uket.panda.1st@gmail.com" }).where(eq(schema.user.id, "owner"));
+    const processing = native ? { fps: 60 as const, native: true as const } : input.processing;
+    const study = await createStudy("owner", { ...input, processing, video: { ...input.video, size: bytes.length } });
     state.head.mockResolvedValue({ ContentLength: bytes.length });
     await enqueueCompletedUpload(study.id, "owner");
     state.get.mockImplementation(async () => ({
       ContentLength: bytes.length, Body: { transformToWebStream: () => Readable.toWeb(Readable.from(bytes)) },
     }));
     const job = { id: study.id, attemptsMade: 0, opts: { attempts: 3 },
-      data: { studyId: study.id, sourceObjectKey: `studies/${study.id}/source`, options: input.processing } };
+      data: { studyId: study.id, sourceObjectKey: `studies/${study.id}/source`, options: processing } };
     let activeUploads = 0;
     let peakUploads = 0;
     state.putFrame.mockImplementation(async () => {
@@ -524,12 +531,19 @@ it("runs the worker on real video and commits frames, metadata and terminal stat
     expect(result.processingProgress).toMatchObject({
       stage: "completed",
       percent: 100,
-      processedFrames: 3,
-      totalFrames: 3,
+      processedFrames: native ? 90 : 3,
+      totalFrames: native ? 90 : 3,
     });
-    expect(result.frames.map((f) => f.timestampMs)).toEqual([0, 1000, 2000]);
-    expect(state.putFrame).toHaveBeenCalledTimes(3);
-    expect((await database.select().from(schema.uploads))[0].metadata).toEqual({ width: 320, height: 240, duration: 3 });
+    expect(result.frames.map((f) => f.timestampMs)).toEqual(native ? Array.from({ length: 90 }, (_, i) => Math.round(i * 1000 / 30)) : [0, 1000, 2000]);
+    expect(state.putFrame).toHaveBeenCalledTimes(native ? 90 : 3);
+    const metadata = (await database.select().from(schema.uploads))[0].metadata;
+    expect(metadata).toMatchObject({ width: 320, height: 240, duration: 3 });
+    const canonical = await buildCanonicalMatch(study.id, "owner");
+    expect(canonical.schemaVersion).toBe(native ? "1.2.0" : "1.1.0");
+    expect(canonical.timeline.coverage.complete).toBe(true);
+    expect(canonical.media.sampling.strategy).toBe(native ? "native" : "fixed_rate");
+    if (native) expect(metadata).toMatchObject({ nativeFrameCount: 90, nativeFps: expect.any(Number) });
+    if (study.visibility === "public") expect((await buildPublicAiStudyIndex(study.id)).timestampNote).toBe(result.timestampNote);
     expect((await database.select().from(schema.jobs))[0].status).toBe("completed");
     expect(state.delete).toHaveBeenCalledWith(`studies/${study.id}/source`);
     await processVideo(job);

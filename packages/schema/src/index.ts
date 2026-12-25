@@ -22,7 +22,8 @@ export const PLAN_LIMITS = {
     priceUsdMonthly: 0,
     maxUploadBytes: 16 * GiB,
     maxVideoSeconds: 2 * 60 * 60,
-    maxFps: 1,
+    maxFps: 60,
+    nativeFrames: false,
     maxFrames: 7200,
     retentionDays: 30,
     queuePriority: 10,
@@ -39,7 +40,8 @@ export const PLAN_LIMITS = {
     priceUsdMonthly: 4.99,
     maxUploadBytes: 32 * GiB,
     maxVideoSeconds: 2 * 60 * 60,
-    maxFps: 2,
+    maxFps: 60,
+    nativeFrames: false,
     maxFrames: 14400,
     retentionDays: 365,
     queuePriority: 5,
@@ -56,7 +58,8 @@ export const PLAN_LIMITS = {
     priceUsdMonthly: 12.99,
     maxUploadBytes: 64 * GiB,
     maxVideoSeconds: 4 * 60 * 60,
-    maxFps: 5,
+    maxFps: 60,
+    nativeFrames: false,
     maxFrames: 72000,
     retentionDays: 365,
     queuePriority: 3,
@@ -73,7 +76,8 @@ export const PLAN_LIMITS = {
     priceUsdMonthly: 49.99,
     maxUploadBytes: 64 * GiB,
     maxVideoSeconds: 4 * 60 * 60,
-    maxFps: 5,
+    maxFps: 60,
+    nativeFrames: true,
     maxFrames: 72000,
     retentionDays: null,
     queuePriority: 1,
@@ -92,6 +96,7 @@ export const PLAN_LIMITS = {
   maxUploadBytes: number;
   maxVideoSeconds: number;
   maxFps: number;
+  nativeFrames: boolean;
   maxFrames: number;
   retentionDays: number | null;
   queuePriority: number;
@@ -146,14 +151,21 @@ export const samplingFpsSchema = z.union([
   z.literal(1),
   z.literal(2),
   z.literal(5),
+  z.literal(10),
+  z.literal(15),
+  z.literal(30),
+  z.literal(60),
 ]);
 
 export const processingOptionsSchema = z.object({
   fps: samplingFpsSchema.default(0.5),
+  native: z.literal(true).optional(),
 });
 
 export const VCMR_SCHEMA = "valostudy.vcmr" as const;
 export const VCMR_SCHEMA_VERSION = "1.1.0" as const;
+export const VCMR_NATIVE_SCHEMA_VERSION = "1.2.0" as const;
+export const VCMR_NATIVE_TIMESTAMP_SEMANTICS = "Source video frame PTS relative to the first decoded video frame, rounded to milliseconds; intervals may vary." as const;
 export const VCMR_TIMESTAMP_SEMANTICS = "Sampling timeline; timestamps are approximate, not original frame PTS." as const;
 
 export const vcmrFrameIdSchema = z.string().regex(/^frame_[0-9]{6}$/);
@@ -186,10 +198,10 @@ export const vcmrFrameCoreSchema = z.object({
   name: frameNameSchema,
   sampleIndex: z.number().int().nonnegative(),
   timestampMs: z.number().int().nonnegative(),
-  source: z.object({
-    kind: z.literal("fixed_rate_sampling"),
-    approximateTimestamp: z.literal(true),
-  }),
+  source: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("fixed_rate_sampling"), approximateTimestamp: z.literal(true) }),
+    z.object({ kind: z.literal("source_frame"), approximateTimestamp: z.literal(false) }),
+  ]),
 });
 
 export const vcmrFrameSchema = vcmrFrameCoreSchema.extend({
@@ -200,11 +212,10 @@ export const vcmrMediaSchema = z.object({
   width: z.number().int().positive().nullable(),
   height: z.number().int().positive().nullable(),
   durationMs: z.number().int().positive().nullable(),
-  sampling: z.object({
-    fps: samplingFpsSchema,
-    strategy: z.literal("fixed_rate"),
-    timestampSemantics: z.literal(VCMR_TIMESTAMP_SEMANTICS),
-  }),
+  sampling: z.discriminatedUnion("strategy", [
+    z.object({ fps: samplingFpsSchema, strategy: z.literal("fixed_rate"), timestampSemantics: z.literal(VCMR_TIMESTAMP_SEMANTICS) }),
+    z.object({ fps: z.number().positive(), strategy: z.literal("native"), timestampSemantics: z.literal(VCMR_NATIVE_TIMESTAMP_SEMANTICS) }),
+  ]),
 });
 
 export const vcmrRoundIdSchema = z.string().regex(/^round_[0-9]{2,3}$/);
@@ -305,7 +316,7 @@ function validateTemporalModel(
   if (value.timeline.durationMs !== value.media.durationMs) {
     ctx.addIssue({ code: "custom", message: "Timeline duration must match media duration", path: ["timeline", "durationMs"] });
   }
-  const expectedInterval = Math.round(1000 / value.media.sampling.fps);
+  const expectedInterval = Math.max(1, Math.round(1000 / value.media.sampling.fps));
   if (value.timeline.samplingIntervalMs !== expectedInterval) {
     ctx.addIssue({ code: "custom", message: "Timeline sampling interval must match media sampling FPS", path: ["timeline", "samplingIntervalMs"] });
   }
@@ -400,7 +411,7 @@ function validateTemporalModel(
 
 export const vcmrExtractionSchema = z.object({
   schema: z.literal(VCMR_SCHEMA),
-  schemaVersion: z.literal(VCMR_SCHEMA_VERSION),
+  schemaVersion: z.union([z.literal(VCMR_SCHEMA_VERSION), z.literal(VCMR_NATIVE_SCHEMA_VERSION)]),
   media: vcmrMediaSchema.extend({
     width: z.number().int().positive(),
     height: z.number().int().positive(),
@@ -414,6 +425,11 @@ export const vcmrExtractionSchema = z.object({
 }).superRefine((value, ctx) => {
   validateFrameIdentity(value.frames, ctx);
   validateTemporalModel(value, ctx);
+  const native = value.media.sampling.strategy === "native";
+  if (value.schemaVersion !== (native ? VCMR_NATIVE_SCHEMA_VERSION : VCMR_SCHEMA_VERSION)
+    || value.frames.some((frame) => frame.source.kind !== (native ? "source_frame" : "fixed_rate_sampling"))) {
+    ctx.addIssue({ code: "custom", message: "Frame source and schema version must match extraction strategy", path: ["media", "sampling"] });
+  }
 });
 
 export const studyCreationSchema = z.object({
@@ -448,7 +464,7 @@ export const manifestSchema = z.object({
     timestampMs: z.number().int().nonnegative(),
     url: z.string().regex(/^\/[0-9a-f]{11}\/frames\/[0-9]{6}\.(?:jpg|webp)$/),
   })).max(MAX_EXTRACTED_FRAMES),
-  timestampNote: z.literal("Sampling timeline; timestamps are approximate, not original frame PTS."),
+  timestampNote: z.union([z.literal(VCMR_TIMESTAMP_SEMANTICS), z.literal(VCMR_NATIVE_TIMESTAMP_SEMANTICS)]),
   coachingProtocol: z.object({
     redditResearchRequired: z.literal(true), promptTemplateVersion: z.string().min(1),
   }),
@@ -460,7 +476,7 @@ export const manifestSchema = z.object({
 
 export const vcmrMatchSchema = z.object({
   schema: z.literal(VCMR_SCHEMA),
-  schemaVersion: z.literal(VCMR_SCHEMA_VERSION),
+  schemaVersion: z.union([z.literal(VCMR_SCHEMA_VERSION), z.literal(VCMR_NATIVE_SCHEMA_VERSION)]),
   study: z.object({
     id: studyIdSchema,
     game: gameSchema,
@@ -493,6 +509,11 @@ export const vcmrMatchSchema = z.object({
   }
   validateFrameIdentity(value.frames, ctx);
   validateTemporalModel(value, ctx);
+  const native = value.media.sampling.strategy === "native";
+  if (value.schemaVersion !== (native ? VCMR_NATIVE_SCHEMA_VERSION : VCMR_SCHEMA_VERSION)
+    || value.frames.some((frame) => frame.source.kind !== (native ? "source_frame" : "fixed_rate_sampling"))) {
+    ctx.addIssue({ code: "custom", message: "Frame source and schema version must match extraction strategy", path: ["media", "sampling"] });
+  }
   for (let index = 0; index < value.frames.length; index += 1) {
     if (!value.frames[index].url.startsWith(`/${value.study.id}/frames/`)) {
       ctx.addIssue({

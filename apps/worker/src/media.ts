@@ -10,6 +10,8 @@ import {
   vcmrExtractionSchema,
   VCMR_SCHEMA,
   VCMR_SCHEMA_VERSION,
+  VCMR_NATIVE_SCHEMA_VERSION,
+  VCMR_NATIVE_TIMESTAMP_SEMANTICS,
   VCMR_TIMESTAMP_SEMANTICS,
   type ProcessingOptions,
 } from "@valostudy/schema";
@@ -84,6 +86,38 @@ export async function probe(path: string, maxVideoSeconds = MAX_VIDEO_SECONDS) {
   return { width, height, duration: data.format.duration };
 }
 
+// Decode frame metadata in presentation order before writing any images.
+// Bound both the number of timestamps and FFmpeg output by the plan budget.
+async function sourceTimestamps(path: string, maxFrames: number, timeoutMs: number) {
+  const timestamps: number[] = [];
+  let buffer = "";
+  const consume = (line: string) => {
+    if (!line.startsWith("frame|")) return;
+    const match = /(?:^|\|)best_effort_timestamp_time=([^|]+)/.exec(line);
+    const timestamp = match ? Number(match[1]) : NaN;
+    if (!Number.isFinite(timestamp)) throw new Error("Source frame is missing a presentation timestamp");
+    if (timestamps.length && timestamp < timestamps[timestamps.length - 1])
+      throw new Error("Source frame timestamps are not in presentation order");
+    timestamps.push(timestamp);
+    if (timestamps.length > maxFrames)
+      throw new Error(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
+  };
+  await runProcess("ffprobe", [
+    "-v", "error", ...inputOptions, "-select_streams", "v:0",
+    "-show_frames", "-show_entries", "frame=best_effort_timestamp_time", "-of", "compact=p=1:nk=0", path,
+  ], timeoutMs, (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split("\n");
+    buffer = lines.pop() ?? "";
+    if (buffer.length > 65536) throw new Error("Invalid FFprobe frame metadata");
+    for (const line of lines) consume(line);
+  });
+  if (buffer) consume(buffer);
+  if (!timestamps.length) throw new Error("No source frames found");
+  const origin = timestamps[0];
+  return timestamps.map((timestamp) => Math.round((timestamp - origin) * 1000));
+}
+
 export async function extract(
   path: string,
   directory: string,
@@ -101,14 +135,26 @@ export async function extract(
 ) {
   const o = processingOptionsSchema.parse(options);
   const metadata = await probe(path, limits.maxVideoSeconds);
-  const expectedFrames = Math.ceil(metadata.duration * o.fps);
+  const ffmpegTimeoutMs = Math.min(
+    6 * 60 * 60 * 1000,
+    Math.max(30 * 60 * 1000, Math.ceil(metadata.duration * 2 * 1000)),
+  );
+  const nativeTimestamps = o.native ? await sourceTimestamps(path, limits.maxFrames, ffmpegTimeoutMs) : null;
+  const expectedFrames = nativeTimestamps?.length ?? Math.ceil(metadata.duration * o.fps);
+  const nominalFps = nativeTimestamps
+    ? (nativeTimestamps.length > 1 && nativeTimestamps.at(-1)! > 0
+      ? (nativeTimestamps.length - 1) * 1000 / nativeTimestamps.at(-1)!
+      : nativeTimestamps.length / metadata.duration)
+    : o.fps;
   if (expectedFrames > limits.maxFrames)
     throw new Error(`Full-match extraction would exceed plan limit of ${limits.maxFrames} frames; choose a lower sampling rate`);
 
   // Each extractor handles a disjoint, frame-aligned segment. JPEG encoding is
   // deliberately full-resolution and 4:4:4 to preserve crosshair/HUD detail.
   const tuning = workerTuning();
-  const processCount = Math.min(tuning.WORKER_FFMPEG_PROCESSES, expectedFrames);
+  // High-rate and native extraction use one continuous decode to avoid
+  // independent seek/filter timelines producing duplicate or missing frames.
+  const processCount = o.native || o.fps > 5 ? 1 : Math.min(tuning.WORKER_FFMPEG_PROCESSES, expectedFrames);
   const threadsPerProcess = Math.max(1, Math.floor(tuning.WORKER_FFMPEG_THREADS / processCount));
   const framesPerProcess = Math.ceil(expectedFrames / processCount);
   const chunks = Array.from({ length: processCount }, (_, index) => {
@@ -121,11 +167,6 @@ export async function extract(
       startSeconds: startFrame / o.fps,
     };
   }).filter((chunk) => chunk.frameCount > 0);
-
-  const ffmpegTimeoutMs = Math.min(
-    6 * 60 * 60 * 1000,
-    Math.max(30 * 60 * 1000, Math.ceil(metadata.duration * 2 * 1000)),
-  );
 
   const completedByChunk = new Array(chunks.length).fill(0);
   let lastReportedPercent = -1;
@@ -141,7 +182,7 @@ export async function extract(
     lastReportedPercent = percent;
     await onProgress?.({
       percent,
-      processedSeconds: Math.min(metadata.duration, processedFrames / o.fps),
+      processedSeconds: Math.min(metadata.duration, processedFrames / nominalFps),
       durationSeconds: metadata.duration,
       expectedFrames,
     });
@@ -154,15 +195,15 @@ export async function extract(
       "-threads", String(threadsPerProcess),
       "-filter_threads", String(threadsPerProcess),
       ...inputOptions,
-      "-ss", chunk.startSeconds.toFixed(6),
+      ...(o.native ? [] : ["-ss", chunk.startSeconds.toFixed(6)]),
       "-i", path,
       "-map", "0:v:0", "-an", "-sn", "-dn",
-      "-vf", `fps=${o.fps}`,
+      ...(o.native ? ["-fps_mode", "passthrough"] : ["-vf", `fps=${o.fps}`]),
       "-c:v", "mjpeg",
       "-threads", String(threadsPerProcess),
       "-pix_fmt", "yuvj444p",
       "-q:v", "2",
-      "-frames:v", String(chunk.frameCount),
+      "-frames:v", String(chunk.frameCount + (o.native ? 1 : 0)),
       "-start_number", String(chunk.startFrame + 1),
       "-progress", "pipe:1", "-nostats",
       "-n", join(directory, "%06d.jpg"),
@@ -192,20 +233,21 @@ export async function extract(
 
   const names = (await readdir(directory)).filter((name) => /^[0-9]{6}\.jpg$/.test(name)).sort();
   if (!names.length) throw new Error("No frames extracted");
+  if (o.native && (names.length !== expectedFrames || names.some((name, index) => name !== `${String(index + 1).padStart(6, "0")}.jpg`)))
+    throw new Error("Decoded frame count differs from source timestamp count");
 
   const durationMs = Math.round(metadata.duration * 1000);
-  const samplingIntervalMs = Math.round(1000 / o.fps);
+  const samplingIntervalMs = Math.max(1, Math.round(1000 / nominalFps));
   const extractedFrames = names.map((name) => {
     const sampleIndex = Number.parseInt(name.slice(0, 6), 10) - 1;
     return {
       id: `frame_${name.slice(0, 6)}`,
       name,
       sampleIndex,
-      timestampMs: Math.round((sampleIndex / o.fps) * 1000),
-      source: {
-        kind: "fixed_rate_sampling" as const,
-        approximateTimestamp: true as const,
-      },
+      timestampMs: nativeTimestamps?.[sampleIndex] ?? Math.round((sampleIndex / o.fps) * 1000),
+      source: o.native
+        ? { kind: "source_frame" as const, approximateTimestamp: false as const }
+        : { kind: "fixed_rate_sampling" as const, approximateTimestamp: true as const },
     };
   });
   const firstTimestampMs = extractedFrames[0]?.timestampMs ?? null;
@@ -213,16 +255,14 @@ export async function extract(
 
   return vcmrExtractionSchema.parse({
     schema: VCMR_SCHEMA,
-    schemaVersion: VCMR_SCHEMA_VERSION,
+    schemaVersion: o.native ? VCMR_NATIVE_SCHEMA_VERSION : VCMR_SCHEMA_VERSION,
     media: {
       width: metadata.width,
       height: metadata.height,
       durationMs,
-      sampling: {
-        fps: o.fps,
-        strategy: "fixed_rate",
-        timestampSemantics: VCMR_TIMESTAMP_SEMANTICS,
-      },
+      sampling: o.native
+        ? { fps: nominalFps, strategy: "native", timestampSemantics: VCMR_NATIVE_TIMESTAMP_SEMANTICS }
+        : { fps: o.fps, strategy: "fixed_rate", timestampSemantics: VCMR_TIMESTAMP_SEMANTICS },
     },
     timeline: {
       origin: "video_start",
