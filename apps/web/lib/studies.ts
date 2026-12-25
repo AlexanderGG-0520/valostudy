@@ -7,6 +7,7 @@ import { selectTemplate, renderSnapshot } from "@valostudy/prompts";
 import {
   manifestSchema, vcmrMatchSchema, studyIdSchema, PLAN_LIMITS,
   VCMR_SCHEMA, VCMR_SCHEMA_VERSION, VCMR_TIMESTAMP_SEMANTICS,
+  VCMR_NATIVE_SCHEMA_VERSION, VCMR_NATIVE_TIMESTAMP_SEMANTICS,
   type Plan, type StudyCreation,
 } from "@valostudy/schema";
 import { Storage, sourceKey } from "@valostudy/storage";
@@ -94,16 +95,17 @@ export async function buildCanonicalMatch(id: string, viewerId?: string) {
   const durationMs = upload?.metadata?.duration
     ? Math.round(upload.metadata.duration * 1000)
     : null;
-  const samplingIntervalMs = Math.round(1000 / study.options.fps);
-  const expectedFrameCount = upload?.metadata?.duration
-    ? Math.ceil(upload.metadata.duration * study.options.fps)
-    : null;
+  const native = Boolean(study.options.native);
+  const fps = native ? upload?.metadata?.nativeFps ?? study.options.fps : study.options.fps;
+  const samplingIntervalMs = Math.max(1, Math.round(1000 / fps));
+  const expectedFrameCount = native ? upload?.metadata?.nativeFrameCount ?? null
+    : upload?.metadata?.duration ? Math.ceil(upload.metadata.duration * study.options.fps) : null;
   const firstTimestampMs = rows[0]?.timestampMs ?? null;
   const lastTimestampMs = rows.at(-1)?.timestampMs ?? null;
 
   return vcmrMatchSchema.parse({
     schema: VCMR_SCHEMA,
-    schemaVersion: VCMR_SCHEMA_VERSION,
+    schemaVersion: native ? VCMR_NATIVE_SCHEMA_VERSION : VCMR_SCHEMA_VERSION,
     study: {
       id,
       game: study.player.game ?? "valorant",
@@ -117,11 +119,9 @@ export async function buildCanonicalMatch(id: string, viewerId?: string) {
       width: upload?.metadata?.width ?? null,
       height: upload?.metadata?.height ?? null,
       durationMs,
-      sampling: {
-        fps: study.options.fps,
-        strategy: "fixed_rate",
-        timestampSemantics: VCMR_TIMESTAMP_SEMANTICS,
-      },
+      sampling: native
+        ? { fps, strategy: "native", timestampSemantics: VCMR_NATIVE_TIMESTAMP_SEMANTICS }
+        : { fps: study.options.fps, strategy: "fixed_rate", timestampSemantics: VCMR_TIMESTAMP_SEMANTICS },
     },
     processing: {
       progress: job?.progress ?? null,
@@ -149,10 +149,9 @@ export async function buildCanonicalMatch(id: string, viewerId?: string) {
       sampleIndex: Number.parseInt(frame.name.slice(0, 6), 10) - 1,
       timestampMs: frame.timestampMs,
       url: `/${id}/frames/${frame.name}`,
-      source: {
-        kind: "fixed_rate_sampling",
-        approximateTimestamp: true,
-      },
+      source: native
+        ? { kind: "source_frame", approximateTimestamp: false }
+        : { kind: "fixed_rate_sampling", approximateTimestamp: true },
     })),
     rounds: [],
     events: [],
@@ -180,7 +179,7 @@ export async function buildManifest(id: string, viewerId?: string) {
       timestampMs: frame.timestampMs,
       url: frame.url,
     })),
-    timestampNote: VCMR_TIMESTAMP_SEMANTICS,
+    timestampNote: canonical.media.sampling.timestampSemantics,
     coachingProtocol: canonical.coaching.protocol,
     prompt: canonical.coaching.prompt,
   });
@@ -207,8 +206,11 @@ export async function buildPublicAiStudyIndex(id: string) {
     ? Math.round(upload.metadata.duration * 1000)
     : null;
 
+  const native = Boolean(study.options.native);
+  const fps = native ? upload?.metadata?.nativeFps ?? study.options.fps : study.options.fps;
   return {
     studyId: id,
+    schemaVersion: native ? VCMR_NATIVE_SCHEMA_VERSION : VCMR_SCHEMA_VERSION,
     player: study.player,
     status: study.status,
     framesExpiredAt: study.framesExpiredAt?.toISOString() ?? null,
@@ -217,12 +219,12 @@ export async function buildPublicAiStudyIndex(id: string) {
       origin: "video_start" as const,
       unit: "ms" as const,
       durationMs,
-      samplingFps: study.options.fps,
-      samplingIntervalMs: Math.round(1000 / study.options.fps),
+      samplingFps: fps,
+      samplingIntervalMs: Math.max(1, Math.round(1000 / fps)),
       observedStartMs: frameStats[0]?.firstTimestampMs ?? null,
       observedEndMs: frameStats[0]?.lastTimestampMs ?? null,
     },
-    timestampNote: VCMR_TIMESTAMP_SEMANTICS,
+    timestampNote: study.options.native ? VCMR_NATIVE_TIMESTAMP_SEMANTICS : VCMR_TIMESTAMP_SEMANTICS,
     coachingProtocol: {
       redditResearchRequired: true,
       promptTemplateVersion: snapshot.templateVersion,
@@ -271,7 +273,7 @@ export async function buildPublicAiFramePage(
     total: Number(totalRow?.count ?? 0),
     rangeStartMs: startMs ?? null,
     rangeEndMs: endMs ?? null,
-    timestampNote: VCMR_TIMESTAMP_SEMANTICS,
+    timestampNote: study.options.native ? VCMR_NATIVE_TIMESTAMP_SEMANTICS : VCMR_TIMESTAMP_SEMANTICS,
     frames: rows.map((frame) => ({
       name: frame.name,
       sampleIndex: Number.parseInt(frame.name.slice(0, 6), 10) - 1,

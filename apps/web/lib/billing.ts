@@ -68,6 +68,8 @@ export function assertPlanInput(plan: Plan, input: StudyCreation) {
   const limits = PLAN_LIMITS[plan];
   if (input.video.size > limits.maxUploadBytes)
     throw new HttpError(403, `${limits.label} allows uploads up to ${limits.maxUploadBytes / 1024 ** 3} GiB`);
+  if (input.processing.native && !limits.nativeFrames)
+    throw new HttpError(403, "Native frame extraction requires Coach");
   if (input.processing.fps > limits.maxFps)
     throw new HttpError(403, `${limits.label} allows sampling up to ${limits.maxFps} FPS`);
 }
