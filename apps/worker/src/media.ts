@@ -28,6 +28,7 @@ export function runProcess(
   args: string[],
   timeoutMs: number,
   onStdout?: (chunk: string) => void | Promise<void>,
+  onStderr?: (chunk: string) => void,
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, { shell: false, stdio: ["ignore", "pipe", "pipe"] });
@@ -54,7 +55,18 @@ export function runProcess(
         stdout += text;
       }
     });
-    child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-8192); });
+    child.stderr.on("data", (chunk: Buffer) => {
+      const text = chunk.toString();
+      stderr = (stderr + text).slice(-8192);
+      if (!handlerError && onStderr) {
+        try {
+          onStderr(text);
+        } catch (error) {
+          handlerError = error;
+          child.kill("SIGKILL");
+        }
+      }
+    });
     child.on("error", (error) => { clearTimeout(timer); reject(error); });
     child.on("close", (code) => {
       clearTimeout(timer);
@@ -86,75 +98,129 @@ export async function probe(path: string, maxVideoSeconds = MAX_VIDEO_SECONDS) {
   return { width, height, duration: data.format.duration };
 }
 
-// Decode frame metadata in presentation order before writing any images.
-// Bound both the number of timestamps and FFmpeg output by the plan budget.
-async function sourceTimestamps(path: string, maxFrames: number, timeoutMs: number) {
+type ExtractionProgress = {
+  percent: number;
+  processedSeconds: number;
+  durationSeconds: number;
+  processedFrames: number;
+  // The native frame count is not known until the source reaches EOF.
+  expectedFrames: number | null;
+};
+type ProgressHandler = (progress: ExtractionProgress) => void | Promise<void>;
+
+// Observe the actual decoded frames in the same FFmpeg invocation that writes
+// JPEGs. showinfo is available in Debian Bookworm's FFmpeg; disabling its
+// checksums avoids touching every pixel a second time merely to collect PTS.
+async function extractNative(
+  path: string,
+  directory: string,
+  duration: number,
+  maxFrames: number,
+  timeoutMs: number,
+  onProgress?: ProgressHandler,
+) {
   const timestamps: number[] = [];
-  let buffer = "";
+  type Rational = { numerator: bigint; denominator: bigint };
+  let timeBase: Rational | undefined;
+  let origin: Rational | undefined;
+  let previous: Rational | undefined;
+  let stderrBuffer = "";
+  let stdoutBuffer = "";
+  let encodedFrames = 0;
+  let lastPercent = 0;
+  let lastReportedFrames = 0;
+  let lastReportedAt = Date.now();
   const consume = (line: string) => {
-    if (!line.startsWith("frame|")) return;
-    const match = /(?:^|\|)best_effort_timestamp_time=([^|]+)/.exec(line);
-    const timestamp = match ? Number(match[1]) : NaN;
-    if (!Number.isFinite(timestamp)) throw new Error("Source frame is missing a presentation timestamp");
-    if (timestamps.length && timestamp < timestamps[timestamps.length - 1])
+    const message = /^\[Parsed_showinfo_\d+ @ [^\]]+\] (.*)$/.exec(line)?.[1];
+    if (message === undefined) return;
+    const config = /^config in time_base: (\d+)\/(\d+),/.exec(message);
+    if (config) {
+      timeBase = { numerator: BigInt(config[1]), denominator: BigInt(config[2]) };
+      if (!timeBase.numerator || !timeBase.denominator) throw new Error("Invalid decoded frame time base");
+      return;
+    }
+    if (!/^n:\s*/.test(message)) return;
+    const match = /^n:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:/.exec(message);
+    if (!timeBase || !match) throw new Error("Source frame is missing a presentation timestamp");
+    const timestamp = { numerator: BigInt(match[1]) * timeBase.numerator, denominator: timeBase.denominator };
+    if (previous && timestamp.numerator * previous.denominator < previous.numerator * timestamp.denominator)
       throw new Error("Source frame timestamps are not in presentation order");
-    timestamps.push(timestamp);
+    origin ??= timestamp;
+    previous = timestamp;
+    // Normalize in the exact rational time base, without pts_time's decimal
+    // truncation or floating-point cancellation on long/non-zero-start videos.
+    const delta = (timestamp.numerator * origin.denominator - origin.numerator * timestamp.denominator) * 1000n;
+    const denominator = timestamp.denominator * origin.denominator;
+    const milliseconds = Number((2n * delta + denominator) / (2n * denominator));
+    if (!Number.isSafeInteger(milliseconds)) throw new Error("Source frame timestamp exceeds supported range");
+    timestamps.push(milliseconds);
     if (timestamps.length > maxFrames)
       throw new Error(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
   };
-  await runProcess("ffprobe", [
-    "-v", "error", ...inputOptions, "-select_streams", "v:0",
-    "-show_frames", "-show_entries", "frame=best_effort_timestamp_time", "-of", "compact=p=1:nk=0", path,
-  ], timeoutMs, (chunk) => {
-    buffer += chunk;
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    if (buffer.length > 65536) throw new Error("Invalid FFprobe frame metadata");
+  const threads = String(workerTuning().WORKER_FFMPEG_THREADS);
+  await onProgress?.({ percent: 0, processedSeconds: 0, durationSeconds: duration, processedFrames: 0, expectedFrames: null });
+  await runProcess("ffmpeg", [
+    "-nostdin", "-v", "info", "-xerror", "-copyts",
+    "-threads", threads, "-filter_threads", threads,
+    ...inputOptions, "-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
+    "-vf", "showinfo=checksum=0", "-fps_mode", "passthrough", "-enc_time_base", "-1",
+    "-c:v", "mjpeg", "-threads", threads, "-pix_fmt", "yuvj444p", "-q:v", "2",
+    // Keep a hard output limit even if timestamps cannot be read correctly.
+    // The extra frame detects over-budget input rather than silently truncating.
+    "-frames:v", String(maxFrames + 1), "-start_number", "1",
+    "-progress", "pipe:1", "-nostats", "-n", join(directory, "%06d.jpg"),
+  ], timeoutMs, async (chunk) => {
+    stdoutBuffer += chunk;
+    const lines = stdoutBuffer.split(/\r?\n/);
+    stdoutBuffer = lines.pop() ?? "";
+    for (const line of lines) {
+      const count = /^frame=\s*(\d+)$/.exec(line);
+      if (count) encodedFrames = Number(count[1]);
+      if (!line.startsWith("progress=")) continue;
+      if (encodedFrames > maxFrames)
+        throw new Error(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
+      const processedSeconds = Math.min(duration, (timestamps[encodedFrames - 1] ?? 0) / 1000);
+      const percent = Math.max(lastPercent, Math.min(99, Math.floor(processedSeconds / duration * 100)));
+      if (percent <= lastPercent && (encodedFrames <= lastReportedFrames || Date.now() - lastReportedAt < 2000)) continue;
+      lastPercent = percent;
+      lastReportedFrames = encodedFrames;
+      lastReportedAt = Date.now();
+      await onProgress?.({ percent, processedSeconds, durationSeconds: duration, processedFrames: encodedFrames, expectedFrames: null });
+    }
+  }, (chunk) => {
+    stderrBuffer += chunk;
+    const lines = stderrBuffer.split(/\r?\n/);
+    stderrBuffer = lines.pop() ?? "";
+    // FFmpeg may emit lengthy codec metadata; bound the incomplete line.
+    if (stderrBuffer.length > 65536) throw new Error("Invalid FFmpeg frame metadata");
     for (const line of lines) consume(line);
   });
-  if (buffer) consume(buffer);
+  if (stderrBuffer) consume(stderrBuffer);
   if (!timestamps.length) throw new Error("No source frames found");
-  const origin = timestamps[0];
-  return timestamps.map((timestamp) => Math.round((timestamp - origin) * 1000));
+  const names = (await readdir(directory)).filter((name) => /^[0-9]{6}\.jpg$/.test(name)).sort();
+  if (names.length > maxFrames)
+    throw new Error(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
+  if (names.length !== timestamps.length || names.some((name, index) => name !== `${String(index + 1).padStart(6, "0")}.jpg`))
+    throw new Error("Decoded frame count differs from source timestamp count");
+  await onProgress?.({ percent: 100, processedSeconds: duration, durationSeconds: duration, processedFrames: names.length, expectedFrames: names.length });
+  return { names, timestamps };
 }
 
-export async function extract(
+async function extractFixed(
   path: string,
   directory: string,
-  options: ProcessingOptions,
-  limits: { maxVideoSeconds: number; maxFrames: number } = {
-    maxVideoSeconds: MAX_VIDEO_SECONDS,
-    maxFrames: MAX_EXTRACTED_FRAMES,
-  },
-  onProgress?: (progress: {
-    percent: number;
-    processedSeconds: number;
-    durationSeconds: number;
-    expectedFrames: number;
-  }) => void | Promise<void>,
+  fps: number,
+  duration: number,
+  expectedFrames: number,
+  ffmpegTimeoutMs: number,
+  onProgress?: ProgressHandler,
 ) {
-  const o = processingOptionsSchema.parse(options);
-  const metadata = await probe(path, limits.maxVideoSeconds);
-  const ffmpegTimeoutMs = Math.min(
-    6 * 60 * 60 * 1000,
-    Math.max(30 * 60 * 1000, Math.ceil(metadata.duration * 2 * 1000)),
-  );
-  const nativeTimestamps = o.native ? await sourceTimestamps(path, limits.maxFrames, ffmpegTimeoutMs) : null;
-  const expectedFrames = nativeTimestamps?.length ?? Math.ceil(metadata.duration * o.fps);
-  const nominalFps = nativeTimestamps
-    ? (nativeTimestamps.length > 1 && nativeTimestamps.at(-1)! > 0
-      ? (nativeTimestamps.length - 1) * 1000 / nativeTimestamps.at(-1)!
-      : nativeTimestamps.length / metadata.duration)
-    : o.fps;
-  if (expectedFrames > limits.maxFrames)
-    throw new Error(`Full-match extraction would exceed plan limit of ${limits.maxFrames} frames; choose a lower sampling rate`);
-
   // Each extractor handles a disjoint, frame-aligned segment. JPEG encoding is
   // deliberately full-resolution and 4:4:4 to preserve crosshair/HUD detail.
   const tuning = workerTuning();
-  // High-rate and native extraction use one continuous decode to avoid
+  // High-rate extraction uses one continuous decode to avoid
   // independent seek/filter timelines producing duplicate or missing frames.
-  const processCount = o.native || o.fps > 5 ? 1 : Math.min(tuning.WORKER_FFMPEG_PROCESSES, expectedFrames);
+  const processCount = fps > 5 ? 1 : Math.min(tuning.WORKER_FFMPEG_PROCESSES, expectedFrames);
   const threadsPerProcess = Math.max(1, Math.floor(tuning.WORKER_FFMPEG_THREADS / processCount));
   const framesPerProcess = Math.ceil(expectedFrames / processCount);
   const chunks = Array.from({ length: processCount }, (_, index) => {
@@ -164,7 +230,7 @@ export async function extract(
       index,
       startFrame,
       frameCount,
-      startSeconds: startFrame / o.fps,
+      startSeconds: startFrame / fps,
     };
   }).filter((chunk) => chunk.frameCount > 0);
 
@@ -182,8 +248,9 @@ export async function extract(
     lastReportedPercent = percent;
     await onProgress?.({
       percent,
-      processedSeconds: Math.min(metadata.duration, processedFrames / nominalFps),
-      durationSeconds: metadata.duration,
+      processedSeconds: Math.min(duration, processedFrames / fps),
+      durationSeconds: duration,
+      processedFrames,
       expectedFrames,
     });
   };
@@ -195,15 +262,15 @@ export async function extract(
       "-threads", String(threadsPerProcess),
       "-filter_threads", String(threadsPerProcess),
       ...inputOptions,
-      ...(o.native ? [] : ["-ss", chunk.startSeconds.toFixed(6)]),
+      "-ss", chunk.startSeconds.toFixed(6),
       "-i", path,
       "-map", "0:v:0", "-an", "-sn", "-dn",
-      ...(o.native ? ["-fps_mode", "passthrough"] : ["-vf", `fps=${o.fps}`]),
+      "-vf", `fps=${fps}`,
       "-c:v", "mjpeg",
       "-threads", String(threadsPerProcess),
       "-pix_fmt", "yuvj444p",
       "-q:v", "2",
-      "-frames:v", String(chunk.frameCount + (o.native ? 1 : 0)),
+      "-frames:v", String(chunk.frameCount),
       "-start_number", String(chunk.startFrame + 1),
       "-progress", "pipe:1", "-nostats",
       "-n", join(directory, "%06d.jpg"),
@@ -225,16 +292,49 @@ export async function extract(
   if (lastReportedPercent < 100) {
     await onProgress?.({
       percent: 100,
-      processedSeconds: metadata.duration,
-      durationSeconds: metadata.duration,
+      processedSeconds: duration,
+      durationSeconds: duration,
+      processedFrames: expectedFrames,
       expectedFrames,
     });
   }
 
-  const names = (await readdir(directory)).filter((name) => /^[0-9]{6}\.jpg$/.test(name)).sort();
+  return (await readdir(directory)).filter((name) => /^[0-9]{6}\.jpg$/.test(name)).sort();
+}
+
+export async function extract(
+  path: string,
+  directory: string,
+  options: ProcessingOptions,
+  limits: { maxVideoSeconds: number; maxFrames: number } = {
+    maxVideoSeconds: MAX_VIDEO_SECONDS,
+    maxFrames: MAX_EXTRACTED_FRAMES,
+  },
+  onProgress?: ProgressHandler,
+) {
+  const o = processingOptionsSchema.parse(options);
+  const metadata = await probe(path, limits.maxVideoSeconds);
+  const ffmpegTimeoutMs = Math.min(
+    6 * 60 * 60 * 1000,
+    Math.max(30 * 60 * 1000, Math.ceil(metadata.duration * 2 * 1000)),
+  );
+  const native = o.native
+    ? await extractNative(path, directory, metadata.duration, limits.maxFrames, ffmpegTimeoutMs, onProgress)
+    : null;
+  const nativeTimestamps = native?.timestamps;
+  const expectedFrames = nativeTimestamps?.length ?? Math.ceil(metadata.duration * o.fps);
+  const nominalFps = nativeTimestamps
+    ? (nativeTimestamps.length > 1 && nativeTimestamps.at(-1)! > 0
+      ? (nativeTimestamps.length - 1) * 1000 / nativeTimestamps.at(-1)!
+      : nativeTimestamps.length / metadata.duration)
+    : o.fps;
+  if (expectedFrames > limits.maxFrames)
+    throw new Error(`Full-match extraction would exceed plan limit of ${limits.maxFrames} frames; choose a lower sampling rate`);
+
+  const names = native?.names ?? await extractFixed(
+    path, directory, o.fps, metadata.duration, expectedFrames, ffmpegTimeoutMs, onProgress,
+  );
   if (!names.length) throw new Error("No frames extracted");
-  if (o.native && (names.length !== expectedFrames || names.some((name, index) => name !== `${String(index + 1).padStart(6, "0")}.jpg`)))
-    throw new Error("Decoded frame count differs from source timestamp count");
 
   const durationMs = Math.round(metadata.duration * 1000);
   const samplingIntervalMs = Math.max(1, Math.round(1000 / nominalFps));
