@@ -57,6 +57,13 @@
       "when": 1795700000000,
       "tag": "0007_four_tier_pricing",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798524097874,
+      "tag": "0008_frame_numeric_order",
+      "breakpoints": true
     }
   ]
 }

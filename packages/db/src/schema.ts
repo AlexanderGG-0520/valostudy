@@ -123,7 +123,10 @@ export const frames = pgTable("extracted_frames", {
   name: text("name").notNull(),
   timestampMs: integer("timestamp_ms").notNull(),
   objectKey: text("object_key").notNull(),
-}, (t) => [primaryKey({ columns: [t.studyId, t.name] })]);
+}, (t) => [
+  primaryKey({ columns: [t.studyId, t.name] }),
+  index("extracted_frames_numeric_order_idx").on(t.studyId, sql`length(split_part(${t.name}, '.', 1))`, t.name),
+]);
 
 export const usageEvents = pgTable("study_usage_events", {
   studyId: text("study_id").primaryKey().references(() => studies.id, { onDelete: "cascade" }),

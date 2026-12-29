@@ -23,7 +23,7 @@ vi.mock("@valostudy/storage", async (original) => ({
   },
 }));
 vi.mock("../apps/web/lib/auth", () => ({ auth: () => ({ api: { getSession: state.getSession } }) }));
-import { createStudy, readableStudy, buildCanonicalMatch, buildPublicAiStudyIndex, buildManifest, enqueueCompletedUpload, ownedUpload } from "../apps/web/lib/studies";
+import { createStudy, readableStudy, buildCanonicalMatch, buildPublicAiStudyIndex, buildPublicAiFramePage, buildStudyPreview, buildManifest, enqueueCompletedUpload, ownedUpload } from "../apps/web/lib/studies";
 import { buildComparisonManifest, createComparison } from "../apps/web/lib/comparisons";
 import { apiOwner, createApiKey, revokeApiKey } from "../apps/web/lib/api-auth";
 import { assignStudy, buildClientManifest, createClient, deleteClient, listClients } from "../apps/web/lib/workspace";
@@ -550,4 +550,64 @@ it.each([false, true])("runs the worker on real video and commits frames, metada
     expect(state.get).toHaveBeenCalledTimes(1);
     expect((await buildManifest(study.id)).prompt).toBe(result.prompt);
   } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+
+it("orders expanded frame names in canonical, MCP and gallery pagination", async () => {
+  const study = await createStudy("owner", { ...input, visibility: "public" });
+  await database.update(schema.studies).set({ status: "completed" });
+  await database.insert(schema.frames).values([
+    { studyId: study.id, name: "1000000.jpg", timestampMs: 2000, objectKey: "third" },
+    { studyId: study.id, name: "999999.jpg", timestampMs: 1000, objectKey: "second" },
+    { studyId: study.id, name: "000001.jpg", timestampMs: 0, objectKey: "first" },
+  ]);
+  const canonical = await buildCanonicalMatch(study.id);
+  expect(canonical.frames.map((f) => [f.id, f.sampleIndex])).toEqual([
+    ["frame_000001", 0], ["frame_999999", 999998], ["frame_1000000", 999999],
+  ]);
+  const page = await buildPublicAiFramePage(study.id, 1, 2);
+  expect(page.frames.map((f) => f.sampleIndex)).toEqual([999998, 999999]);
+  const preview = await buildStudyPreview(study.id);
+  expect(preview.frameCount).toBe(3);
+  expect(preview.frames.map((f) => f.timestampMs)).toEqual([0, 1000, 2000]);
+  const response = await frameListGET(new Request(`http://localhost/${study.id}/frames.json?offset=1&limit=2`), { params: Promise.resolve({ id: study.id }) });
+  expect((await response.json()).frames.map((f: { timestampMs: number }) => f.timestampMs)).toEqual([1000, 2000]);
+});
+
+it("loads only the first gallery page for a private Study", async () => {
+  const study = await createStudy("owner", { ...input, visibility: "private" });
+  await database.update(schema.studies).set({ status: "completed" });
+  await database.insert(schema.frames).values(Array.from({ length: 125 }, (_, i) => ({
+    studyId: study.id, name: `${String(i + 1).padStart(6, "0")}.jpg`, timestampMs: i, objectKey: `frame/${i}`,
+  })));
+  await expect(buildStudyPreview(study.id)).rejects.toMatchObject({ status: 404 });
+  const preview = await buildStudyPreview(study.id, "owner");
+  expect(preview.frameCount).toBe(125);
+  expect(preview.frames).toHaveLength(120);
+  expect(preview.frames.at(-1)?.timestampMs).toBe(119);
+});
+
+it("fails a deterministic frame budget violation without retrying or retaining the source", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "valostudy-limit-"));
+  try {
+    const source = join(directory, "source.mp4");
+    await runProcess("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=16x16:rate=1", "-t", "601", "-c:v", "mpeg4", source], 10000);
+    const bytes = await readFile(source);
+    const processing = { fps: 60 as const };
+    const study = await createStudy("owner", { ...input, processing, video: { ...input.video, size: bytes.length } });
+    state.head.mockResolvedValue({ ContentLength: bytes.length });
+    await enqueueCompletedUpload(study.id, "owner");
+    state.get.mockResolvedValue({ ContentLength: bytes.length, Body: { transformToWebStream: () => Readable.toWeb(Readable.from(bytes)) } });
+    await expect(processVideo({
+      id: study.id, attemptsMade: 0, opts: { attempts: 3 },
+      data: { studyId: study.id, sourceObjectKey: `studies/${study.id}/source`, options: processing },
+    })).rejects.toMatchObject({ name: "UnrecoverableError", message: expect.stringContaining("36000") });
+    expect((await readableStudy(study.id))?.status).toBe("failed");
+    expect(await database.select().from(schema.jobs)).toMatchObject([{ status: "failed", attempts: 1 }]);
+    expect((await database.select().from(schema.usageEvents))[0].releasedAt).toBeInstanceOf(Date);
+    expect(state.delete).toHaveBeenCalledWith(`studies/${study.id}/source`);
+    expect(state.putFrame).not.toHaveBeenCalled();
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

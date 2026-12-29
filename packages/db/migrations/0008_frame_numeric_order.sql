@@ -1,0 +1,1 @@
+CREATE INDEX "extracted_frames_numeric_order_idx" ON "extracted_frames" USING btree ("study_id",length(split_part("name", '.', 1)),"name");

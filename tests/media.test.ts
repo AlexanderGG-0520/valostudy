@@ -147,7 +147,7 @@ it("keeps every 120 FPS source frame with a nonzero starting PTS", async () => {
       "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=120",
       "-t", "1", "-c:v", "mpeg4", "-bf", "2", "-output_ts_offset", "3", source,
     ], 10000);
-    const result = await extract(source, output, { fps: 60, native: true }, { maxFrames: 120, maxVideoSeconds: 5 });
+    const result = await extract(source, output, { fps: 60, native: true }, { maxFrames: null, maxVideoSeconds: 5 });
     expect(result.frames).toHaveLength(120);
     expect(result.frames.map((frame) => frame.timestampMs)).toEqual(Array.from({ length: 120 }, (_, i) => Math.round(i * 1000 / 120)));
     expect(result.timeline.coverage).toEqual({ expectedFrameCount: 120, observedFrameCount: 120, complete: true });

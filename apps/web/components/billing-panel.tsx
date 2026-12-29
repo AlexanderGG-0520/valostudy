@@ -38,9 +38,9 @@ function features(plan: Plan) {
   return [
     limits.publicStudyLimitLabel,
     `最大${limits.maxFps} FPS · 動画最大${limits.maxVideoSeconds / 3600}時間`,
-    `60 FPSでは最大${Math.floor(limits.maxFrames / 60 / 60)}分（枚数上限）`,
+    limits.maxFrames === null ? "フレーム枚数上限なし" : `60 FPSでは最大${Math.floor(limits.maxFrames / 60 / 60)}分（枚数上限）`,
     ...(limits.nativeFrames ? ["元動画の全フレーム抽出（可変FPS対応）"] : []),
-    `最大${limits.maxUploadBytes / 1024 ** 3} GiB · ${limits.maxFrames.toLocaleString("en-US")} frames`,
+    `最大${limits.maxUploadBytes / 1024 ** 3} GiB · ${limits.maxFrames === null ? "Unlimited frames" : `${limits.maxFrames.toLocaleString("en-US")} frames`}`,
     limits.retentionDays === null ? "フレーム保持期限なし" : `フレーム${limits.retentionDays}日保持`,
     "Public / Private",
     ...(limits.compareLimit ? [`最大${limits.compareLimit} Study比較`] : []),

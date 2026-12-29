@@ -32,7 +32,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
       .select({ name: frames.name, timestampMs: frames.timestampMs })
       .from(frames)
       .where(eq(frames.studyId, id))
-      .orderBy(asc(frames.name))
+      .orderBy(sql`length(split_part(${frames.name}, '.', 1))`, asc(frames.name))
       .limit(limit)
       .offset(offset);
 

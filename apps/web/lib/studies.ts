@@ -5,7 +5,7 @@ import {
 import { insertWithStudyId } from "@valostudy/db/id";
 import { selectTemplate, renderSnapshot } from "@valostudy/prompts";
 import {
-  manifestSchema, vcmrMatchSchema, studyIdSchema, PLAN_LIMITS,
+  manifestSchema, vcmrMatchSchema, studyIdSchema, PLAN_LIMITS, frameStem, frameSampleIndex,
   VCMR_SCHEMA, VCMR_SCHEMA_VERSION, VCMR_TIMESTAMP_SEMANTICS,
   VCMR_NATIVE_SCHEMA_VERSION, VCMR_NATIVE_TIMESTAMP_SEMANTICS,
   type Plan, type StudyCreation,
@@ -87,7 +87,7 @@ export async function buildCanonicalMatch(id: string, viewerId?: string) {
     db().select({ progress: jobs.progress }).from(jobs).where(eq(jobs.studyId, id)),
     db().select({ metadata: uploads.metadata }).from(uploads).where(eq(uploads.studyId, id)),
     study.status === "completed" && !study.framesExpiredAt
-      ? db().select().from(frames).where(eq(frames.studyId, id)).orderBy(asc(frames.name))
+      ? db().select().from(frames).where(eq(frames.studyId, id)).orderBy(sql`length(split_part(${frames.name}, '.', 1))`, asc(frames.name))
       : Promise.resolve([]),
   ]);
   if (!snapshot) throw new Error("Missing prompt snapshot");
@@ -144,9 +144,9 @@ export async function buildCanonicalMatch(id: string, viewerId?: string) {
       },
     },
     frames: rows.map((frame) => ({
-      id: `frame_${frame.name.slice(0, 6)}`,
+      id: `frame_${frameStem(frame.name)}`,
       name: frame.name,
-      sampleIndex: Number.parseInt(frame.name.slice(0, 6), 10) - 1,
+      sampleIndex: frameSampleIndex(frame.name),
       timestampMs: frame.timestampMs,
       url: `/${id}/frames/${frame.name}`,
       source: native
@@ -164,6 +164,39 @@ export async function buildCanonicalMatch(id: string, viewerId?: string) {
       prompt: snapshot.prompt,
     },
   });
+}
+
+// The interactive Study page only needs metadata and its initial gallery page.
+// Do not materialize an entire unlimited Coach manifest for ordinary navigation.
+export async function buildStudyPreview(id: string, viewerId?: string) {
+  const study = await readableStudy(id, viewerId);
+  if (!study) throw new HttpError(404, "Study not found");
+  const visibleFrames = study.status === "completed" && !study.framesExpiredAt;
+  const [[snapshot], [job], [totalRow], rows] = await Promise.all([
+    db().select().from(promptSnapshots).where(eq(promptSnapshots.studyId, id)),
+    db().select({ progress: jobs.progress }).from(jobs).where(eq(jobs.studyId, id)),
+    visibleFrames
+      ? db().select({ count: sql<number>`count(*)` }).from(frames).where(eq(frames.studyId, id))
+      : Promise.resolve([{ count: 0 }]),
+    visibleFrames
+      ? db().select({ name: frames.name, timestampMs: frames.timestampMs })
+        .from(frames).where(eq(frames.studyId, id))
+        .orderBy(sql`length(split_part(${frames.name}, '.', 1))`, asc(frames.name)).limit(120)
+      : Promise.resolve([]),
+  ]);
+  if (!snapshot) throw new Error("Missing prompt snapshot");
+  return {
+    studyId: id,
+    player: study.player,
+    status: study.status,
+    visibility: study.visibility,
+    processingProgress: job?.progress ?? null,
+    framesExpiredAt: study.framesExpiredAt?.toISOString() ?? null,
+    frameCount: Number(totalRow?.count ?? 0),
+    frames: rows.map((frame) => ({ timestampMs: frame.timestampMs, url: `/${id}/frames/${frame.name}` })),
+    timestampNote: study.options.native ? VCMR_NATIVE_TIMESTAMP_SEMANTICS : VCMR_TIMESTAMP_SEMANTICS,
+    prompt: snapshot.prompt,
+  };
 }
 
 export async function buildManifest(id: string, viewerId?: string) {
@@ -263,7 +296,7 @@ export async function buildPublicAiFramePage(
     db().select({ name: frames.name, timestampMs: frames.timestampMs })
       .from(frames)
       .where(where)
-      .orderBy(asc(frames.name))
+      .orderBy(sql`length(split_part(${frames.name}, '.', 1))`, asc(frames.name))
       .limit(limit)
       .offset(offset),
   ]);
@@ -276,7 +309,7 @@ export async function buildPublicAiFramePage(
     timestampNote: study.options.native ? VCMR_NATIVE_TIMESTAMP_SEMANTICS : VCMR_TIMESTAMP_SEMANTICS,
     frames: rows.map((frame) => ({
       name: frame.name,
-      sampleIndex: Number.parseInt(frame.name.slice(0, 6), 10) - 1,
+      sampleIndex: frameSampleIndex(frame.name),
       timestampMs: frame.timestampMs,
       url: `/${id}/frames/${frame.name}`,
     })),

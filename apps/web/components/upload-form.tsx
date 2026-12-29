@@ -183,7 +183,7 @@ export function UploadForm() {
       if (duration !== null) {
         if (duration > limits.maxVideoSeconds)
           throw new Error(`このプランでは録画は最大 ${limits.maxVideoSeconds / 3600} 時間です`);
-        if (!native && Math.ceil(duration * fps) > limits.maxFrames)
+        if (!native && limits.maxFrames !== null && Math.ceil(duration * fps) > limits.maxFrames)
           throw new Error("この録画ではフレーム数が多すぎます。抽出間隔を長くしてください");
       }
 
@@ -494,7 +494,7 @@ export function UploadForm() {
               <option value="60">60 FPS · 約17msごと</option>
               {limits.nativeFrames && <option value="native">元動画の全フレーム · Coach</option>}
             </select>
-            <span className="field-hint">このプランは最大 {limits.maxFps} FPS / {limits.maxFrames.toLocaleString()} フレーム。60 FPSでは最大 {Math.floor(limits.maxFrames / 60 / 60)} 分。固定FPSが元動画より高い場合は画像が重複します。{limits.nativeFrames && " 元フレーム抽出は実際の枚数で判定します。"}</span>
+            <span className="field-hint">このプランは最大 {limits.maxFps} FPS（固定FPS抽出）。{limits.maxFrames === null ? "フレーム枚数上限なし。" : `最大 ${limits.maxFrames.toLocaleString()} フレーム、60 FPSでは最大 ${Math.floor(limits.maxFrames / 60 / 60)} 分。`}固定FPSが元動画より高い場合は画像が重複します。{limits.nativeFrames && " 元フレーム抽出は元動画のFPSを維持します。"}</span>
           </label>
           <label>
             <span className="field-label">公開範囲</span>

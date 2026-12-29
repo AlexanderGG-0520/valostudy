@@ -4,12 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import type { Job } from "bullmq";
+import { UnrecoverableError, type Job } from "bullmq";
 import { db, studies, jobs, uploads, frames, usageEvents, eq, and, inArray, isNull } from "@valostudy/db";
 import { PLAN_LIMITS, processingJobSchema, type ProcessingProgress } from "@valostudy/schema";
 import { Storage, frameKey, sourceKey } from "@valostudy/storage";
 import { log, workerTuning } from "@valostudy/config";
-import { extract } from "./media";
+import { extract, FrameLimitError } from "./media";
 
 const DAY = 24 * 60 * 60 * 1000;
 const FRAME_DB_BATCH_SIZE = 1000;
@@ -243,7 +243,8 @@ export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade"
       plan: study.plan,
     });
   } catch (e) {
-    const status = job.attemptsMade + 1 < (job.opts.attempts ?? 1) ? "queued" : "failed";
+    const terminal = e instanceof FrameLimitError;
+    const status = !terminal && job.attemptsMade + 1 < (job.opts.attempts ?? 1) ? "queued" : "failed";
     await db().transaction(async (tx) => {
       await tx.update(studies).set({ status }).where(and(
         eq(studies.id, id),
@@ -251,7 +252,7 @@ export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade"
       ));
       await tx.update(jobs).set({
         status,
-        error: "Video processing failed; see worker logs",
+        error: terminal ? e.message : "Video processing failed; see worker logs",
         progress: status === "failed"
           ? { stage: "failed", percent: 0, processedFrames: null, totalFrames: null, startedAt }
           : { stage: "queued", percent: 0, processedFrames: null, totalFrames: null, startedAt: null },
@@ -289,6 +290,7 @@ export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade"
       duration: Date.now() - started,
       reason: e instanceof Error ? e.message : "Unknown",
     });
+    if (terminal) throw new UnrecoverableError(e.message);
     throw e;
   } finally {
     if (directory) await rm(directory, { recursive: true, force: true });
