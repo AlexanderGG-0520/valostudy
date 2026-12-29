@@ -1,5 +1,5 @@
 import { it, expect } from "vitest";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { runProcess, probe, extract } from "../apps/worker/src/media";
@@ -95,8 +95,10 @@ it("preserves individual source frame timestamps, including variable-rate gaps",
     const source = join(dir, "variable.mp4");
     const output = join(dir, "frames");
     const fixed = join(dir, "fixed");
+    const overLimit = join(dir, "over-limit");
     await mkdir(output);
     await mkdir(fixed);
+    await mkdir(overLimit);
     await runProcess("ffmpeg", [
       "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=60",
       "-t", "1", "-vf", "select=not(mod(n\\,3))+not(mod(n\\,7))",
@@ -106,8 +108,17 @@ it("preserves individual source frame timestamps, including variable-rate gaps",
       "-v", "error", "-select_streams", "v:0", "-show_frames",
       "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", source,
     ], 10000)).frames.map((row: { best_effort_timestamp_time: string }) => Number(row.best_effort_timestamp_time));
-    await expect(extract(source, output, { fps: 60, native: true }, { maxFrames: 2, maxVideoSeconds: 2 })).rejects.toThrow("exceeds plan limit");
-    const result = await extract(source, output, { fps: 60, native: true });
+    await expect(extract(source, overLimit, { fps: 60, native: true }, { maxFrames: 2, maxVideoSeconds: 2 })).rejects.toThrow("exceeds plan limit");
+    expect((await readdir(overLimit)).length).toBeLessThanOrEqual(3);
+    const progress: { percent: number; processedFrames: number; expectedFrames: number | null }[] = [];
+    // The exact limit must succeed (rather than accidentally rejecting at EOF).
+    const result = await extract(source, output, { fps: 60, native: true }, { maxFrames: reference.length, maxVideoSeconds: 2 }, (update) => {
+      progress.push(update);
+    });
+    expect(progress[0]).toMatchObject({ percent: 0, processedFrames: 0, expectedFrames: null });
+    expect(progress.slice(0, -1).every((update) => update.expectedFrames === null && update.percent < 100)).toBe(true);
+    expect(progress.at(-1)).toMatchObject({ percent: 100, processedFrames: reference.length, expectedFrames: reference.length });
+    expect(progress.map((update) => update.percent)).toEqual(progress.map((update) => update.percent).sort((a, b) => a - b));
     expect(result.schemaVersion).toBe("1.2.0");
     expect(result.media.sampling.strategy).toBe("native");
     expect(result.frames.map((frame) => frame.timestampMs)).toEqual(reference.map((time: number) => Math.round((time - reference[0]) * 1000)));
@@ -120,6 +131,26 @@ it("preserves individual source frame timestamps, including variable-rate gaps",
     expect(sampled.frames[1].timestampMs).toBe(17);
     expect(sampled.frames[2].timestampMs).toBe(33);
     expect(sampled.frames.length).toBeGreaterThan(result.frames.length);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+
+it("keeps every 120 FPS source frame with a nonzero starting PTS", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "valostudy-native-120-"));
+  try {
+    const source = join(dir, "120fps.mp4");
+    const output = join(dir, "frames");
+    await mkdir(output);
+    await runProcess("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=120",
+      "-t", "1", "-c:v", "mpeg4", "-bf", "2", "-output_ts_offset", "3", source,
+    ], 10000);
+    const result = await extract(source, output, { fps: 60, native: true }, { maxFrames: 120, maxVideoSeconds: 5 });
+    expect(result.frames).toHaveLength(120);
+    expect(result.frames.map((frame) => frame.timestampMs)).toEqual(Array.from({ length: 120 }, (_, i) => Math.round(i * 1000 / 120)));
+    expect(result.timeline.coverage).toEqual({ expectedFrameCount: 120, observedFrameCount: 120, complete: true });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

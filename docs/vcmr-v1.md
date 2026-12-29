@@ -163,4 +163,7 @@ decoded video frame and rounded to milliseconds. Variable frame intervals are
 preserved; sampling FPS and interval are nominal summaries, not exact timing.
 Clients should use each individual frame's timestamp and sample index.
 The actual source frame count is used for coverage and the plan budget.
+JPEGs and presentation timestamps are collected during a single FFmpeg decode;
+progress reports elapsed video time and the number of written frames, while the
+exact total is determined only after extraction completes.
 The original video is still removed after processing.

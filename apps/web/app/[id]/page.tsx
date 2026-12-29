@@ -52,7 +52,9 @@ export default async function StudyPage({ params }: { params: Promise<{ id: stri
   const progressPercent = progress?.percent ?? 0;
   const frameProgress = progress?.totalFrames
     ? `${(progress.processedFrames ?? 0).toLocaleString()} / ${progress.totalFrames.toLocaleString()} frames`
-    : null;
+    : progress?.processedFrames != null
+      ? `${progress.processedFrames.toLocaleString()} frames`
+      : null;
   const appOrigin = (process.env.PUBLIC_APP_URL ?? process.env.BETTER_AUTH_URL ?? "").replace(/\/$/, "");
   const mcpUrl = appOrigin ? `${appOrigin}/mcp` : "/mcp";
 

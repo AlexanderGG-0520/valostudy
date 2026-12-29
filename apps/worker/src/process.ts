@@ -126,20 +126,17 @@ export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade"
     stage = "ffmpeg";
     if (study.options.native && !limits.nativeFrames) throw new Error("Native extraction requires Coach");
     if (study.options.fps > limits.maxFps) throw new Error("Sampling FPS exceeds plan limit");
+    await setProgress({ stage: "extract", percent: 15, processedFrames: 0, totalFrames: null });
     const ffmpegStarted = Date.now();
     const result = await extract(source, output, study.options, {
       maxVideoSeconds: limits.maxVideoSeconds,
       maxFrames: limits.maxFrames,
     }, async (progress) => {
       const weightedPercent = Math.min(75, 15 + Math.floor(progress.percent * 0.6));
-      const processedFrames = Math.min(
-        progress.expectedFrames,
-        Math.floor((progress.expectedFrames * progress.percent) / 100),
-      );
       await setProgress({
         stage: "extract",
         percent: weightedPercent,
-        processedFrames,
+        processedFrames: progress.processedFrames,
         totalFrames: progress.expectedFrames,
       });
     });
