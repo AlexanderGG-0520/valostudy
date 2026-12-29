@@ -1,7 +1,7 @@
 import { headers } from "next/headers";
 import { notFound } from "next/navigation";
 import { auth } from "../../lib/auth";
-import { buildManifest, readableStudy } from "../../lib/studies";
+import { buildStudyPreview } from "../../lib/studies";
 import { HttpError } from "../../lib/http";
 import { StudyProcessingRefresh } from "../../components/study-processing-refresh";
 import { ProcessingTiming } from "../../components/processing-timing";
@@ -39,15 +39,13 @@ function phaseState(current: string | undefined, phase: string) {
 export default async function StudyPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const session = await auth().api.getSession({ headers: await headers() });
-  const m = await buildManifest(id, session?.user.id).catch((e: unknown) => {
+  const m = await buildStudyPreview(id, session?.user.id).catch((e: unknown) => {
     if (e instanceof HttpError && e.status === 404) notFound();
     throw e;
   });
-  const study = await readableStudy(id, session?.user.id);
-  if (!study) notFound();
-  const initialFrames = m.frames.slice(0, 120);
+  const initialFrames = m.frames;
   const processing = m.status === "pending" || m.status === "queued" || m.status === "processing";
-  const missingCompletedFrames = m.status === "completed" && !m.framesExpiredAt && m.frames.length === 0;
+  const missingCompletedFrames = m.status === "completed" && !m.framesExpiredAt && m.frameCount === 0;
   const progress = m.processingProgress;
   const progressPercent = progress?.percent ?? 0;
   const frameProgress = progress?.totalFrames
@@ -128,11 +126,11 @@ export default async function StudyPage({ params }: { params: Promise<{ id: stri
       </p>
     </section>}
 
-    {m.status === "completed" && !m.framesExpiredAt && m.frames.length > 0 &&
+    {m.status === "completed" && !m.framesExpiredAt && m.frameCount > 0 &&
       <AiCoachingPanel
         studyId={id}
         mcpUrl={mcpUrl}
-        isPublic={study.visibility === "public"}
+        isPublic={m.visibility === "public"}
       />}
 
     {m.status === "completed" && <>
@@ -165,16 +163,16 @@ export default async function StudyPage({ params }: { params: Promise<{ id: stri
       <pre>{m.prompt}</pre>
     </section>
 
-    {m.status === "completed" && !m.framesExpiredAt && m.frames.length > 0 && <>
+    {m.status === "completed" && !m.framesExpiredAt && m.frameCount > 0 && <>
       <div className="frame-heading">
         <div>
           <p className="eyebrow">FRAME EVIDENCE</p>
           <h2>フレーム</h2>
         </div>
-        <p>{m.frames.length.toLocaleString()} frames · {m.timestampNote}</p>
+        <p>{m.frameCount.toLocaleString()} frames · {m.timestampNote}</p>
       </div>
 
-      <FrameGallery studyId={id} initialFrames={initialFrames} totalFrames={m.frames.length} />
+      <FrameGallery studyId={id} initialFrames={initialFrames} totalFrames={m.frameCount} />
     </>}
   </main>;
 }

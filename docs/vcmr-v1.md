@@ -162,7 +162,7 @@ Their timestamps are source presentation timestamps normalized to the first
 decoded video frame and rounded to milliseconds. Variable frame intervals are
 preserved; sampling FPS and interval are nominal summaries, not exact timing.
 Clients should use each individual frame's timestamp and sample index.
-The actual source frame count is used for coverage and the plan budget.
+The actual source frame count is used for coverage. Coach has no per-Study frame-count quota; duration, upload size, timeouts and infrastructure resources still apply. Frame names and IDs retain their six-digit minimum width and expand numerically beyond 999,999.
 JPEGs and presentation timestamps are collected during a single FFmpeg decode;
 progress reports elapsed video time and the number of written frames, while the
 exact total is determined only after extraction completes.

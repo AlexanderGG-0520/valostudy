@@ -361,6 +361,13 @@ describe("ValoStudy MCP", () => {
     expect(mocks.storageGet).toHaveBeenCalledWith("first");
   });
 
+  it("accepts expanded native frame names and reports their complete sample index", async () => {
+    mockFrame("1000000.jpg", 9000000, [0xff, 0xd8]);
+    const body = await (await handleMcpRequest(batchRequest({ frame_names: ["1000000.jpg"] }))).json();
+    expect(body.result.isError).toBeUndefined();
+    expect(JSON.parse(body.result.content[2].text)).toMatchObject({ frame_name: "1000000.jpg", sample_index: 999999 });
+  });
+
   it("samples actual range rows evenly and includes endpoints", async () => {
     mockFrame("000001.jpg", 0, [0xff, 0xd8]);
     mocks.buildPublicAiFramePage.mockImplementation(async (_id: string, offset: number) => ({

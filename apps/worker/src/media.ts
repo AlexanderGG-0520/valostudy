@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { z } from "zod";
 import { workerTuning } from "@valostudy/config";
 import {
-  MAX_EXTRACTED_FRAMES,
+  PLAN_LIMITS,
+  frameNameSchema,
+  frameStem,
+  frameSampleIndex,
   MAX_VIDEO_SECONDS,
   processingOptionsSchema,
   vcmrExtractionSchema,
@@ -108,6 +111,14 @@ type ExtractionProgress = {
 };
 type ProgressHandler = (progress: ExtractionProgress) => void | Promise<void>;
 
+export class FrameLimitError extends Error {}
+
+async function extractedNames(directory: string) {
+  return (await readdir(directory))
+    .filter((name) => name.endsWith(".jpg") && frameNameSchema.safeParse(name).success)
+    .sort((a, b) => frameSampleIndex(a) - frameSampleIndex(b));
+}
+
 // Observe the actual decoded frames in the same FFmpeg invocation that writes
 // JPEGs. showinfo is available in Debian Bookworm's FFmpeg; disabling its
 // checksums avoids touching every pixel a second time merely to collect PTS.
@@ -115,7 +126,7 @@ async function extractNative(
   path: string,
   directory: string,
   duration: number,
-  maxFrames: number,
+  maxFrames: number | null,
   timeoutMs: number,
   onProgress?: ProgressHandler,
 ) {
@@ -154,8 +165,8 @@ async function extractNative(
     const milliseconds = Number((2n * delta + denominator) / (2n * denominator));
     if (!Number.isSafeInteger(milliseconds)) throw new Error("Source frame timestamp exceeds supported range");
     timestamps.push(milliseconds);
-    if (timestamps.length > maxFrames)
-      throw new Error(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
+    if (maxFrames !== null && timestamps.length > maxFrames)
+      throw new FrameLimitError(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
   };
   const threads = String(workerTuning().WORKER_FFMPEG_THREADS);
   await onProgress?.({ percent: 0, processedSeconds: 0, durationSeconds: duration, processedFrames: 0, expectedFrames: null });
@@ -167,7 +178,7 @@ async function extractNative(
     "-c:v", "mjpeg", "-threads", threads, "-pix_fmt", "yuvj444p", "-q:v", "2",
     // Keep a hard output limit even if timestamps cannot be read correctly.
     // The extra frame detects over-budget input rather than silently truncating.
-    "-frames:v", String(maxFrames + 1), "-start_number", "1",
+    ...(maxFrames === null ? [] : ["-frames:v", String(maxFrames + 1)]), "-start_number", "1",
     "-progress", "pipe:1", "-nostats", "-n", join(directory, "%06d.jpg"),
   ], timeoutMs, async (chunk) => {
     stdoutBuffer += chunk;
@@ -177,8 +188,8 @@ async function extractNative(
       const count = /^frame=\s*(\d+)$/.exec(line);
       if (count) encodedFrames = Number(count[1]);
       if (!line.startsWith("progress=")) continue;
-      if (encodedFrames > maxFrames)
-        throw new Error(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
+      if (maxFrames !== null && encodedFrames > maxFrames)
+        throw new FrameLimitError(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
       const processedSeconds = Math.min(duration, (timestamps[encodedFrames - 1] ?? 0) / 1000);
       const percent = Math.max(lastPercent, Math.min(99, Math.floor(processedSeconds / duration * 100)));
       if (percent <= lastPercent && (encodedFrames <= lastReportedFrames || Date.now() - lastReportedAt < 2000)) continue;
@@ -197,9 +208,9 @@ async function extractNative(
   });
   if (stderrBuffer) consume(stderrBuffer);
   if (!timestamps.length) throw new Error("No source frames found");
-  const names = (await readdir(directory)).filter((name) => /^[0-9]{6}\.jpg$/.test(name)).sort();
-  if (names.length > maxFrames)
-    throw new Error(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
+  const names = await extractedNames(directory);
+  if (maxFrames !== null && names.length > maxFrames)
+    throw new FrameLimitError(`Native extraction exceeds plan limit of ${maxFrames} frames; choose a lower sampling rate`);
   if (names.length !== timestamps.length || names.some((name, index) => name !== `${String(index + 1).padStart(6, "0")}.jpg`))
     throw new Error("Decoded frame count differs from source timestamp count");
   await onProgress?.({ percent: 100, processedSeconds: duration, durationSeconds: duration, processedFrames: names.length, expectedFrames: names.length });
@@ -299,16 +310,16 @@ async function extractFixed(
     });
   }
 
-  return (await readdir(directory)).filter((name) => /^[0-9]{6}\.jpg$/.test(name)).sort();
+  return extractedNames(directory);
 }
 
 export async function extract(
   path: string,
   directory: string,
   options: ProcessingOptions,
-  limits: { maxVideoSeconds: number; maxFrames: number } = {
+  limits: { maxVideoSeconds: number; maxFrames: number | null } = {
     maxVideoSeconds: MAX_VIDEO_SECONDS,
-    maxFrames: MAX_EXTRACTED_FRAMES,
+    maxFrames: PLAN_LIMITS.coach.maxFrames,
   },
   onProgress?: ProgressHandler,
 ) {
@@ -328,8 +339,8 @@ export async function extract(
       ? (nativeTimestamps.length - 1) * 1000 / nativeTimestamps.at(-1)!
       : nativeTimestamps.length / metadata.duration)
     : o.fps;
-  if (expectedFrames > limits.maxFrames)
-    throw new Error(`Full-match extraction would exceed plan limit of ${limits.maxFrames} frames; choose a lower sampling rate`);
+  if (limits.maxFrames !== null && expectedFrames > limits.maxFrames)
+    throw new FrameLimitError(`Full-match extraction would exceed plan limit of ${limits.maxFrames} frames; choose a lower sampling rate`);
 
   const names = native?.names ?? await extractFixed(
     path, directory, o.fps, metadata.duration, expectedFrames, ffmpegTimeoutMs, onProgress,
@@ -339,9 +350,9 @@ export async function extract(
   const durationMs = Math.round(metadata.duration * 1000);
   const samplingIntervalMs = Math.max(1, Math.round(1000 / nominalFps));
   const extractedFrames = names.map((name) => {
-    const sampleIndex = Number.parseInt(name.slice(0, 6), 10) - 1;
+    const sampleIndex = frameSampleIndex(name);
     return {
-      id: `frame_${name.slice(0, 6)}`,
+      id: `frame_${frameStem(name)}`,
       name,
       sampleIndex,
       timestampMs: nativeTimestamps?.[sampleIndex] ?? Math.round((sampleIndex / o.fps) * 1000),

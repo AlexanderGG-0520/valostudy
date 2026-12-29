@@ -1,6 +1,6 @@
 import { and, db, eq, frames } from "@valostudy/db";
 import { config, log } from "@valostudy/config";
-import { frameNameSchema, studyIdSchema, VCMR_SCHEMA_VERSION } from "@valostudy/schema";
+import { frameNameSchema, frameNamePattern, frameSampleIndex, studyIdSchema, VCMR_SCHEMA_VERSION } from "@valostudy/schema";
 import { Storage } from "@valostudy/storage";
 import { buildPublicAiFramePage, buildPublicAiStudyIndex, readableStudy } from "./studies";
 import { HttpError } from "./http";
@@ -121,7 +121,7 @@ const COACHING_PROTOCOL_SCHEMA = {
 const FRAME_METADATA_SCHEMA = {
   type: "object",
   properties: {
-    frame_name: { type: "string", pattern: "^\\d{6}\\.(?:jpg|webp)$" },
+    frame_name: { type: "string", pattern: frameNamePattern },
     sample_index: { type: "integer", minimum: 0, description: "Zero-based fixed-rate sample index on the canonical timeline." },
     timestamp_ms: { type: "integer", minimum: 0 },
     url: URL_PROPERTY,
@@ -237,7 +237,7 @@ export const MCP_TOOLS: ToolDefinition[] = [
   {
     name: "list_frames",
     title: "List frame evidence",
-    description: "Use to inspect a completed public Study across the match timeline. Returns one deterministic page of frame metadata ordered by frame name; use frame_name values with get_frame. Page size is 1 to 240.",
+    description: "Use to inspect a completed public Study across the match timeline. Returns one deterministic page of frame metadata ordered by numeric frame index; use frame_name values with get_frame. Page size is 1 to 240.",
     inputSchema: {
       type: "object",
       properties: {
@@ -297,7 +297,7 @@ export const MCP_TOOLS: ToolDefinition[] = [
         study_id: STUDY_ID_PROPERTY,
         frame_name: {
           type: "string",
-          pattern: "^\\d{6}\\.(?:jpg|webp)$",
+          pattern: frameNamePattern,
           description: "Frame filename returned by list_frames, for example 000241.jpg.",
         },
       },
@@ -453,7 +453,7 @@ async function publicFrame(id: string, name: string, origin: string, maxEncodedC
   const metadata = {
     study_id: id,
     frame_name: name,
-    sample_index: Number.parseInt(name.slice(0, 6), 10) - 1,
+    sample_index: frameSampleIndex(name),
     timestamp_ms: frame.timestampMs,
     mime_type: mimeType,
     url: absoluteUrl(origin, `/${id}/frames/${name}`),

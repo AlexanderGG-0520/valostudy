@@ -1,7 +1,12 @@
 import { z } from "zod";
 
 export const studyIdSchema = z.string().regex(/^[0-9a-f]{11}$/);
-export const frameNameSchema = z.string().regex(/^[0-9]{6}\.(?:jpg|webp)$/);
+// Legacy six-digit names are retained; FFmpeg naturally expands the numeric
+// stem when extraction crosses one million frames.
+export const frameNamePattern = "^(?:[0-9]{6}|[1-9][0-9]{6,14})\\.(?:jpg|webp)$";
+export const frameNameSchema = z.string().regex(new RegExp(frameNamePattern));
+export const frameStem = (name: string) => name.slice(0, name.lastIndexOf("."));
+export const frameSampleIndex = (name: string) => Number(frameStem(name)) - 1;
 export const processingStatusSchema = z.enum(["pending", "queued", "processing", "completed", "failed"]);
 export const processingStageSchema = z.enum(["queued", "download", "extract", "persist", "finalize", "completed", "failed"]);
 export const processingProgressSchema = z.object({
@@ -24,7 +29,7 @@ export const PLAN_LIMITS = {
     maxVideoSeconds: 2 * 60 * 60,
     maxFps: 60,
     nativeFrames: false,
-    maxFrames: 14400,
+    maxFrames: 36000,
     retentionDays: 30,
     queuePriority: 10,
     cooldownHours: 6,
@@ -42,7 +47,7 @@ export const PLAN_LIMITS = {
     maxVideoSeconds: 2 * 60 * 60,
     maxFps: 60,
     nativeFrames: false,
-    maxFrames: 28800,
+    maxFrames: 72000,
     retentionDays: 365,
     queuePriority: 5,
     cooldownHours: null,
@@ -78,7 +83,7 @@ export const PLAN_LIMITS = {
     maxVideoSeconds: 4 * 60 * 60,
     maxFps: 60,
     nativeFrames: true,
-    maxFrames: 144000,
+    maxFrames: null,
     retentionDays: null,
     queuePriority: 1,
     cooldownHours: null,
@@ -97,7 +102,7 @@ export const PLAN_LIMITS = {
   maxVideoSeconds: number;
   maxFps: number;
   nativeFrames: boolean;
-  maxFrames: number;
+  maxFrames: number | null;
   retentionDays: number | null;
   queuePriority: number;
   cooldownHours: number | null;
@@ -117,7 +122,6 @@ export const MAX_UPLOAD_BYTES = PLAN_LIMITS.coach.maxUploadBytes;
 export const PART_BYTES = 16 * 1024 ** 2;
 export const MAX_UPLOAD_PARTS = Math.ceil(MAX_UPLOAD_BYTES / PART_BYTES);
 export const MAX_VIDEO_SECONDS = PLAN_LIMITS.coach.maxVideoSeconds;
-export const MAX_EXTRACTED_FRAMES = PLAN_LIMITS.coach.maxFrames;
 
 export const gameSchema = z.enum(["valorant", "league_of_legends"]);
 export type Game = z.infer<typeof gameSchema>;
@@ -168,7 +172,7 @@ export const VCMR_NATIVE_SCHEMA_VERSION = "1.2.0" as const;
 export const VCMR_NATIVE_TIMESTAMP_SEMANTICS = "Source video frame PTS relative to the first decoded video frame, rounded to milliseconds; intervals may vary." as const;
 export const VCMR_TIMESTAMP_SEMANTICS = "Sampling timeline; timestamps are approximate, not original frame PTS." as const;
 
-export const vcmrFrameIdSchema = z.string().regex(/^frame_[0-9]{6}$/);
+export const vcmrFrameIdSchema = z.string().regex(/^frame_(?:[0-9]{6}|[1-9][0-9]{6,14})$/);
 
 export const vcmrTimeRangeSchema = z.object({
   startMs: z.number().int().nonnegative(),
@@ -205,7 +209,7 @@ export const vcmrFrameCoreSchema = z.object({
 });
 
 export const vcmrFrameSchema = vcmrFrameCoreSchema.extend({
-  url: z.string().regex(/^\/[0-9a-f]{11}\/frames\/[0-9]{6}\.(?:jpg|webp)$/),
+  url: z.string().regex(/^\/[0-9a-f]{11}\/frames\/(?:[0-9]{6}|[1-9][0-9]{6,14})\.(?:jpg|webp)$/),
 });
 
 export const vcmrMediaSchema = z.object({
@@ -259,7 +263,7 @@ function validateFrameIdentity(
   const ids = new Set<string>();
   for (let index = 0; index < frames.length; index += 1) {
     const frame = frames[index];
-    const expected = `frame_${frame.name.slice(0, 6)}`;
+    const expected = `frame_${frameStem(frame.name)}`;
     if (frame.id !== expected) {
       ctx.addIssue({
         code: "custom",
@@ -267,7 +271,7 @@ function validateFrameIdentity(
         path: ["frames", index, "id"],
       });
     }
-    const expectedSampleIndex = Number.parseInt(frame.name.slice(0, 6), 10) - 1;
+    const expectedSampleIndex = frameSampleIndex(frame.name);
     if (frame.sampleIndex !== expectedSampleIndex) {
       ctx.addIssue({
         code: "custom",
@@ -418,7 +422,7 @@ export const vcmrExtractionSchema = z.object({
     durationMs: z.number().int().positive(),
   }),
   timeline: vcmrTimelineSchema,
-  frames: z.array(vcmrFrameCoreSchema).max(MAX_EXTRACTED_FRAMES),
+  frames: z.array(vcmrFrameCoreSchema),
   rounds: z.array(vcmrRoundSchema).max(512).default([]),
   events: z.array(vcmrEventSchema).max(250000).default([]),
   annotations: z.array(vcmrAnnotationSchema).max(250000).default([]),
@@ -462,8 +466,8 @@ export const manifestSchema = z.object({
   framesExpiredAt: z.iso.datetime().nullable().default(null),
   frames: z.array(z.object({
     timestampMs: z.number().int().nonnegative(),
-    url: z.string().regex(/^\/[0-9a-f]{11}\/frames\/[0-9]{6}\.(?:jpg|webp)$/),
-  })).max(MAX_EXTRACTED_FRAMES),
+    url: z.string().regex(/^\/[0-9a-f]{11}\/frames\/(?:[0-9]{6}|[1-9][0-9]{6,14})\.(?:jpg|webp)$/),
+  })),
   timestampNote: z.union([z.literal(VCMR_TIMESTAMP_SEMANTICS), z.literal(VCMR_NATIVE_TIMESTAMP_SEMANTICS)]),
   coachingProtocol: z.object({
     redditResearchRequired: z.literal(true), promptTemplateVersion: z.string().min(1),
@@ -492,7 +496,7 @@ export const vcmrMatchSchema = z.object({
     framesExpiredAt: z.iso.datetime().nullable(),
   }),
   timeline: vcmrTimelineSchema,
-  frames: z.array(vcmrFrameSchema).max(MAX_EXTRACTED_FRAMES),
+  frames: z.array(vcmrFrameSchema),
   rounds: z.array(vcmrRoundSchema).max(512).default([]),
   events: z.array(vcmrEventSchema).max(250000).default([]),
   annotations: z.array(vcmrAnnotationSchema).max(250000).default([]),

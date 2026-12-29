@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { generateStudyId, insertWithStudyId } from "@valostudy/db/id";
-import { studyIdSchema, manifestSchema, playerSettingsSchema, studyCreationSchema, processingJobSchema, PART_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_PARTS, MAX_EXTRACTED_FRAMES, PLAN_LIMITS } from "@valostudy/schema";
+import { studyIdSchema, manifestSchema, playerSettingsSchema, studyCreationSchema, processingJobSchema, PART_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_PARTS, frameNameSchema, frameSampleIndex, PLAN_LIMITS } from "@valostudy/schema";
 import { sourceKey, frameKey, partSize } from "@valostudy/storage";
 import { template, renderSnapshot } from "@valostudy/prompts";
 import { id, input, manifest } from "./fixtures";
@@ -26,12 +26,24 @@ describe("Study IDs", () => {
   });
 });
 describe("shared validation", () => {
-  it("allows doubled extraction budgets for every plan and the global frame schema", () => {
-    expect(PLAN_LIMITS.free.maxFrames).toBe(14400);
-    expect(PLAN_LIMITS.plus.maxFrames).toBe(28800);
+  it("raises Free and Plus budgets, keeps Pro, and removes the Coach frame quota", () => {
+    expect(PLAN_LIMITS.free.maxFrames).toBe(36000);
+    expect(PLAN_LIMITS.plus.maxFrames).toBe(72000);
     expect(PLAN_LIMITS.pro.maxFrames).toBe(144000);
-    expect(PLAN_LIMITS.coach.maxFrames).toBe(144000);
-    expect(MAX_EXTRACTED_FRAMES).toBe(144000);
+    expect(PLAN_LIMITS.coach.maxFrames).toBeNull();
+  });
+  it("accepts large manifests and expanded frame names without losing the sample index", () => {
+    expect(frameNameSchema.parse("999999.webp")).toBe("999999.webp");
+    expect(frameNameSchema.parse("1000000.jpg")).toBe("1000000.jpg");
+    expect(frameSampleIndex("1000000.jpg")).toBe(999999);
+    expect(frameNameSchema.safeParse("0000001.jpg").success).toBe(false);
+    expect(frameKey(id, "1000000.jpg")).toBe(`studies/${id}/frames/1000000.jpg`);
+    const large = Array.from({ length: 144001 }, (_, i) => ({
+      timestampMs: i,
+      url: `/${id}/frames/${String(i + 1).padStart(6, "0")}.jpg`,
+    }));
+    expect(manifestSchema.parse({ ...manifest, frames: large }).frames).toHaveLength(144001);
+    expect(manifestSchema.parse({ ...manifest, frames: [{ timestampMs: 0, url: `/${id}/frames/1000000.jpg` }] }).frames[0].url).toContain("1000000.jpg");
   });
   it("accepts the manifest and rejects internal or cross-Study frame URLs", () => {
     expect(manifestSchema.parse(manifest)).toEqual(manifest);
