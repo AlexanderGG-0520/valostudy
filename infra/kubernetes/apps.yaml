@@ -37,7 +37,7 @@ spec:
       securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
       containers:
         - name: web
-          image: ghcr.io/alexandergg-0520/valostudy-web:186dfb60df25a7be8f0a78a58860acb84d436aeb
+          image: ghcr.io/alexandergg-0520/valostudy-web:92715387d9620a86f3f34bbba56f3dd6cd92954b
           ports: [{ containerPort: 3000 }]
           envFrom:
             - configMapRef: { name: valostudy-config }
@@ -78,7 +78,7 @@ spec:
       securityContext: { runAsNonRoot: true, runAsUser: 1000, fsGroup: 1000 }
       containers:
         - name: worker
-          image: ghcr.io/alexandergg-0520/valostudy-worker:186dfb60df25a7be8f0a78a58860acb84d436aeb
+          image: ghcr.io/alexandergg-0520/valostudy-worker:92715387d9620a86f3f34bbba56f3dd6cd92954b
           envFrom:
             - configMapRef: { name: valostudy-config }
             - secretRef: { name: valostudy-secrets }
