@@ -50,7 +50,7 @@ importers:
         version: 19.3.0(@types/react@19.3.4)
       bullmq:
         specifier: ^6.9.1
-        version: 6.9.1(ioredis@6.1.0)
+        version: 6.9.1(ioredis@6.1.1)
       drizzle-orm:
         specifier: ^0.45.4
         version: 0.45.4(@electric-sql/pglite@0.6.4)(kysely@0.29.10)(postgres@4.3.0)
@@ -165,7 +165,7 @@ importers:
         version: link:../../packages/storage
       bullmq:
         specifier: ^6.9.1
-        version: 6.9.1(ioredis@5.11.1)
+        version: 6.9.1(ioredis@6.1.1)
       ioredis:
         specifier: ^6.1.1
         version: 6.1.1
@@ -3789,7 +3789,7 @@ snapshots:
 
   buffer-from@1.1.2: {}
 
-  bullmq@6.9.1(ioredis@5.11.1):
+  bullmq@6.9.1(ioredis@6.1.1):
     dependencies:
       cron-parser: 5.10.7
       msgpackr: 2.1.4
