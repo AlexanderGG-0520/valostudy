@@ -124,6 +124,8 @@ export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade"
     await setProgress({ stage: "download", percent: 15, processedFrames: null, totalFrames: null });
 
     stage = "ffmpeg";
+    if (study.options.native && !limits.nativeFrames) throw new Error("Native extraction requires Coach");
+    if (study.options.fps > limits.maxFps) throw new Error("Sampling FPS exceeds plan limit");
     const ffmpegStarted = Date.now();
     const result = await extract(source, output, study.options, {
       maxVideoSeconds: limits.maxVideoSeconds,
@@ -208,6 +210,7 @@ export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade"
           width: result.media.width,
           height: result.media.height,
           duration: result.media.durationMs / 1000,
+          ...(study.options.native ? { nativeFps: result.media.sampling.fps, nativeFrameCount: result.frames.length } : {}),
         },
       }).where(eq(uploads.studyId, id));
       await tx.update(studies).set({

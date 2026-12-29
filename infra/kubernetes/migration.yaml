@@ -21,7 +21,7 @@ spec:
         fsGroup: 1000
       containers:
         - name: migrate
-          image: ghcr.io/alexandergg-0520/valostudy-worker:8e675871d06154f246c846019bad8cc14d9d3ae3
+          image: ghcr.io/alexandergg-0520/valostudy-worker:186dfb60df25a7be8f0a78a58860acb84d436aeb
           command:
             - ./node_modules/.bin/tsx
             - packages/db/src/migrate.ts

@@ -102,7 +102,7 @@ export const uploads = pgTable("video_uploads", {
   expectedBytes: bigint("expected_bytes", { mode: "number" }).notNull(),
   expiresAt: time("expires_at").notNull(),
   completedAt: time("completed_at"),
-  metadata: jsonb("metadata").$type<{ width: number; height: number; duration: number }>(),
+  metadata: jsonb("metadata").$type<{ width: number; height: number; duration: number; nativeFps?: number; nativeFrameCount?: number }>(),
 });
 
 export const jobs = pgTable("processing_jobs", {

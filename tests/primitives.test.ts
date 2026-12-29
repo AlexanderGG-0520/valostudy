@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { generateStudyId, insertWithStudyId } from "@valostudy/db/id";
-import { studyIdSchema, manifestSchema, playerSettingsSchema, studyCreationSchema, processingJobSchema, PART_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_PARTS, PLAN_LIMITS } from "@valostudy/schema";
+import { studyIdSchema, manifestSchema, playerSettingsSchema, studyCreationSchema, processingJobSchema, PART_BYTES, MAX_UPLOAD_BYTES, MAX_UPLOAD_PARTS, MAX_EXTRACTED_FRAMES, PLAN_LIMITS } from "@valostudy/schema";
 import { sourceKey, frameKey, partSize } from "@valostudy/storage";
 import { template, renderSnapshot } from "@valostudy/prompts";
 import { id, input, manifest } from "./fixtures";
@@ -26,6 +26,13 @@ describe("Study IDs", () => {
   });
 });
 describe("shared validation", () => {
+  it("allows doubled extraction budgets for every plan and the global frame schema", () => {
+    expect(PLAN_LIMITS.free.maxFrames).toBe(14400);
+    expect(PLAN_LIMITS.plus.maxFrames).toBe(28800);
+    expect(PLAN_LIMITS.pro.maxFrames).toBe(144000);
+    expect(PLAN_LIMITS.coach.maxFrames).toBe(144000);
+    expect(MAX_EXTRACTED_FRAMES).toBe(144000);
+  });
   it("accepts the manifest and rejects internal or cross-Study frame URLs", () => {
     expect(manifestSchema.parse(manifest)).toEqual(manifest);
     for (const url of ["https://bucket.example/internal.webp", "/00000000000/frames/000001.webp", `/${id}/frames/../source`])
@@ -40,6 +47,9 @@ describe("shared validation", () => {
     expect(studyCreationSchema.safeParse({ ...input, video: { size: MAX_UPLOAD_BYTES + 1, mimeType: "video/mp4" } }).success).toBe(false);
     expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 5 } }).success).toBe(true);
     expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 3 } }).success).toBe(false);
+    expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 60 } }).success).toBe(true);
+    expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 61 } }).success).toBe(false);
+    expect(studyCreationSchema.safeParse({ ...input, processing: { fps: 60, native: true } }).success).toBe(true);
     expect(PLAN_LIMITS.free.cooldownHours).toBe(6);
     expect(PLAN_LIMITS.plus.rollingStudyLimit).toBe(15);
     expect(PLAN_LIMITS.pro.rollingStudyLimit).toBe(60);

@@ -151,3 +151,16 @@ shapes. For example, an OCR kill-feed detector should eventually emit typed
 belong in adapters derived from VCMR, never in the canonical schema itself.
 
 League of Legends Studies use `player.game: "league_of_legends"`, `player.champion`, and `player.role`. Legacy VALORANT player objects omit `game` and remain valid. The shared fixed-rate timeline describes video time, not the in-game clock; round/event arrays are empty unless actual evidence exists. The selected coaching template is snapshotted at creation.
+
+## Native frame extraction (VCMR 1.2)
+
+Fixed-rate Studies continue to emit VCMR 1.1.0, including existing Studies.
+Coach can instead extract every decoded source video frame without FPS
+resampling. These Studies emit VCMR 1.2.0, with `media.sampling.strategy`
+equal to `native` and `source.kind` equal to `source_frame`.
+Their timestamps are source presentation timestamps normalized to the first
+decoded video frame and rounded to milliseconds. Variable frame intervals are
+preserved; sampling FPS and interval are nominal summaries, not exact timing.
+Clients should use each individual frame's timestamp and sample index.
+The actual source frame count is used for coverage and the plan budget.
+The original video is still removed after processing.
