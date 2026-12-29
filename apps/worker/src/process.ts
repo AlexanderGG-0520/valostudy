@@ -10,37 +10,10 @@ import { PLAN_LIMITS, processingJobSchema, type ProcessingProgress } from "@valo
 import { Storage, frameKey, sourceKey } from "@valostudy/storage";
 import { log, workerTuning } from "@valostudy/config";
 import { extract, FrameLimitError } from "./media";
+import { persistFrames } from "./persist";
 
 const DAY = 24 * 60 * 60 * 1000;
 const FRAME_DB_BATCH_SIZE = 1000;
-
-async function forEachConcurrent<T>(
-  items: readonly T[],
-  concurrency: number,
-  task: (item: T) => Promise<void>,
-) {
-  let nextIndex = 0;
-  let firstError: unknown;
-
-  await Promise.all(Array.from(
-    { length: Math.min(Math.max(1, concurrency), items.length) },
-    async () => {
-      for (;;) {
-        if (firstError) return;
-        const index = nextIndex++;
-        if (index >= items.length) return;
-        try {
-          await task(items[index]);
-        } catch (error) {
-          firstError ??= error;
-          return;
-        }
-      }
-    },
-  ));
-
-  if (firstError) throw firstError;
-}
 
 export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade" | "opts">) {
   const payload = processingJobSchema.parse(job.data);
@@ -164,20 +137,27 @@ export async function processVideo(job: Pick<Job, "data" | "id" | "attemptsMade"
       objectKey: frameKey(id, frame.name),
     }));
 
-    let uploadedFrames = 0;
-    let nextPersistReport = 1;
     await setProgress({ stage: "persist", percent: 75, processedFrames: 0, totalFrames: rows.length });
-    await forEachConcurrent(rows, frameUploadConcurrency, async (frame) => {
+    log("frames_persist_started", {
+      studyId: id, jobId: job.id, stage, frameCount: rows.length, concurrency: frameUploadConcurrency,
+    });
+    let lastPersistLogAt = persistStarted;
+    await persistFrames(rows, frameUploadConcurrency, async (frame) => {
       await storage.putFrame(frame.objectKey, await readFile(join(output, frame.name)));
-      uploadedFrames += 1;
-      const persistPercent = Math.min(98, 75 + Math.floor((uploadedFrames / rows.length) * 23));
-      if (persistPercent >= nextPersistReport || uploadedFrames === rows.length) {
-        nextPersistReport = persistPercent + 1;
-        await setProgress({
-          stage: "persist",
-          percent: persistPercent,
-          processedFrames: uploadedFrames,
-          totalFrames: rows.length,
+    }, async (processedFrames) => {
+      await setProgress({
+        stage: "persist",
+        percent: Math.min(98, 75 + Math.floor((processedFrames / rows.length) * 23)),
+        processedFrames,
+        totalFrames: rows.length,
+      });
+      const now = Date.now();
+      if (now - lastPersistLogAt >= 30_000) {
+        lastPersistLogAt = now;
+        log("frames_persist_progress", {
+          studyId: id, jobId: job.id, stage, processedFrames, totalFrames: rows.length,
+          duration: now - persistStarted,
+          framesPerSecond: Number((processedFrames / ((now - persistStarted) / 1000)).toFixed(2)),
         });
       }
     });
